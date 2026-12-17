@@ -757,6 +757,168 @@ hesaplanarak geleceğe ait bilgilerin modele
 sızması önlenecektir.
 
 ---
+
+### Aşama 3 — Özellik Mühendisliği (Feature Engineering)
+
+Bu aşamada IEEE-CIS veri setindeki finansal işlemlerden,
+dolandırıcılık tespit modelinde kullanılabilecek 15 adet
+sayısal özellik üretilmiştir.
+
+Özellikler, geçmiş işlem bilgilerinden yararlanılarak hem
+batch hem de streaming ortamlarında hesaplanabilecek
+şekilde tasarlanmıştır.
+
+#### 3.1 Kullanıcı Anahtarının Oluşturulması
+
+Veri setinde doğrudan kullanıcı kimliği bulunmadığından
+card1 ve addr1 sütunları kullanılarak yaklaşık bir kullanıcı
+anahtarı oluşturulmuştur.
+
+Eksik veya geçersiz kullanıcı bilgilerine sahip işlemler
+için TransactionID tabanlı geçici anahtar kullanılmıştır.
+
+| Ölçüm | Sonuç |
+|---|---:|
+| Toplam işlem | 590.540 |
+| Benzersiz anahtar | 103.237 |
+| Geçerli kullanıcı anahtarına sahip işlem | 524.834 |
+| Geçici anahtara sahip işlem | 65.706 |
+| Eksik anahtar | 0 |
+
+#### 3.2 Tutar Özellikleri
+
+- `log_amount`: İşlem tutarına logaritmik dönüşüm uygulanması.
+- `amount_zscore`: İşlem tutarının kullanıcının geçmiş
+  işlem tutarı ortalamasından sapması.
+- `amount_history_ready`: Tutar geçmişinin yeterlilik bilgisi.
+
+Kullanıcının geçmiş ortalaması ve standart sapması
+kullanılarak z-skor hesaplanmıştır.
+
+    z = (TransactionAmt - historical_mean) / historical_std
+
+459.948 işlemde yeterli tutar geçmişi bulunurken,
+130.592 işlemde geçmiş yetersizliği belirlenmiştir.
+
+#### 3.3 Sıklık Özellikleri
+
+- `txn_count_1h`: Son bir saatteki işlem sayısı.
+- `txn_count_24h`: Son 24 saatteki işlem sayısı.
+- `time_since_last_txn`: Son işlemden geçen süre.
+- `has_previous_txn`: Geçmiş işlem bulunma durumu.
+
+| Ölçüm | Ortalama | Maksimum |
+|---|---:|---:|
+| Son 1 saat işlem sayısı | 0,4837 | 191 |
+| Son 24 saat işlem sayısı | 3,9342 | 880 |
+
+Kayan zaman pencerelerinde mevcut işlem ve aynı
+zaman damgasındaki işlemler geçmişe dahil edilmemiştir.
+
+#### 3.4 Davranışsal Özellikler
+
+Kullanıcıların e-posta domaini, cihaz bilgisi ve göreli
+işlem saati alışkanlıklarından davranışsal özellikler
+üretilmiştir.
+
+- `is_new_email_domain`
+- `is_new_device`
+- `is_unusual_hour`
+- `email_missing`
+- `device_missing`
+- `email_history_ready`
+- `device_history_ready`
+- `hour_history_ready`
+
+| Davranışsal ölçüm | İşlem sayısı |
+|---|---:|
+| Yeni e-posta domaini | 37.864 |
+| Yeni cihaz | 12.921 |
+| Alışılmadık saat | 68.352 |
+| Eksik e-posta bilgisi | 94.456 |
+| Eksik cihaz bilgisi | 471.874 |
+
+Eksik bilgiler ve kullanıcı geçmişinin yetersiz olması
+ayrı göstergeler ile temsil edilmiştir.
+
+#### 3.5 Veri Sızıntısının Önlenmesi
+
+Özellikler hesaplanırken yalnızca mevcut işlemden
+daha eski işlemler kullanılmıştır.
+
+Hedef değişken isFraud, özellik üretiminde kullanılmamıştır.
+
+Aynı zaman damgasına sahip işlemlerin birbirini
+etkilemesi önlenmiştir.
+
+#### 3.6 Batch ve Streaming Uyumluluğu
+
+Batch hesaplamaları PySpark Window fonksiyonları ile
+gerçekleştirilmiştir.
+
+Streaming uyumlu referans hesaplamalar için kullanıcı
+bazlı durum yönetimi geliştirilmiştir.
+
+- Tutar istatistikleri: Welford algoritması.
+- İşlem sıklığı: deque ve kayan zaman pencereleri.
+- E-posta ve cihaz geçmişi: set veri yapısı.
+- Saat alışkanlıkları: 24 elemanlı sayaç listesi.
+
+Her işlem grubunun özellikleri hesaplandıktan sonra
+kullanıcının geçmiş bilgileri güncellenmektedir.
+
+#### 3.7 Batch-Streaming Karşılaştırma Testi
+
+İki hesaplama yöntemi gerçek veri setinden seçilen
+16.376 işlem üzerinde karşılaştırılmıştır.
+
+| Test ölçütü | Sonuç |
+|---|---:|
+| Test edilen özellik | 15 |
+| Test edilen işlem | 16.376 |
+| Toplam karşılaştırma | 245.640 |
+| Uyumsuz değer | 0 |
+| Hesaplama uyumu | %100 |
+
+Test edilen işlemlerde iki yöntemin aynı özellik
+sonuçlarını ürettiği doğrulanmıştır.
+
+Canlı Kafka entegrasyonu ve gecikmeli işlem yönetimi
+streaming pipeline geliştirme aşamasında ele alınacaktır.
+
+#### 3.8 İşlenmiş Veri Setinin Kaydedilmesi
+
+Özellik mühendisliği sonucunda elde edilen veri seti
+Apache Parquet formatında kaydedilmiştir.
+
+| Ölçüm | Değer |
+|---|---:|
+| Toplam işlem | 590.540 |
+| Model özelliği | 15 |
+| Yardımcı sütun | 5 |
+| Toplam sütun | 20 |
+| Dosya formatı | Parquet |
+| Sıkıştırma | Snappy |
+| Dosya boyutu | 15,52 MiB |
+
+Oluşturulan veri seti tekrar Spark ile okunmuş ve
+kaydedilen veri yapısı doğrulanmıştır.
+
+Çıktı konumu:
+
+`data/processed/ieee_features.parquet/`
+
+#### 3.9 İlgili Dosyalar
+
+- [Özellik Mühendisliği Notebook](notebooks/02_feature_engineering.ipynb)
+- [PySpark Özellik Fonksiyonları](src/features.py)
+- [Streaming State Mekanizması](src/feature_state.py)
+- [Detaylı Özellik Dokümantasyonu](docs/features.md)
+
+Bu aşamada oluşturulan veri seti, sonraki aşamada
+Spark MLlib ile gerçekleştirilecek model eğitiminde
+kullanılacaktır.
+
 ## Ekip
 
 | Üye | Sorumluluk |
