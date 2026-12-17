@@ -1,0 +1,11 @@
+pyspark==3.5.3
+pandas
+numpy
+matplotlib
+seaborn
+scikit-learn
+jupyter
+confluent-kafka
+cassandra-driver
+elasticsearch>=8,<9
+kaggle
