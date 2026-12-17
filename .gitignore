@@ -1,0 +1,21 @@
+# Veri ve modeller (çok büyük)
+data/raw/*
+data/processed/*
+models/*
+!**/.gitkeep
+
+# Spark checkpoint ve loglar
+checkpoints/
+spark-warehouse/
+metastore_db/
+derby.log
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
+
+# Gizli bilgiler
+kaggle.json
+.env
