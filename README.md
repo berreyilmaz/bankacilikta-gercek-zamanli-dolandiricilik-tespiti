@@ -318,7 +318,445 @@ _(Proje tamamlandığında doldurulacak)_
 - Model metrikleri (PR-AUC, Recall, Precision, F1)
 - Performans testi (gecikme, throughput)
 - Dashboard ekran görüntüleri
+---
 
+### Aşama 2 – Keşifsel Veri Analizi (EDA)
+
+**Amaç:** Finansal işlem verilerinin yapısını incelemek,
+dolandırıcılık davranışlarını anlamak, veri kalitesini
+değerlendirmek ve makine öğrenmesi modelinde kullanılacak
+özelliklerin belirlenmesine teknik temel oluşturmaktır.
+
+**Notebook:** [01_eda.ipynb](notebooks/01_eda.ipynb)
+
+#### 2.1 Kullanılan teknolojiler ve yöntem
+
+| Teknoloji | Kullanım amacı |
+|---|---|
+| Apache Spark 3.5.3 | Büyük veri işleme ve gruplama |
+| PySpark | Spark işlemlerinin Python üzerinden gerçekleştirilmesi |
+| Pandas | Özet tabloların oluşturulması |
+| NumPy | Sayısal hesaplamalar |
+| Matplotlib | Grafiklerin oluşturulması |
+| Seaborn | İstatistiksel görselleştirme |
+| Jupyter Notebook | Analiz süreçlerinin yürütülmesi ve belgelenmesi |
+
+Spark oturumu `local[2]` modunda oluşturulmuş ve paralel
+işlemler için iki çalışma iş parçacığı kullanılmıştır.
+`spark.sql.shuffle.partitions` değeri yerel çalışma
+ortamına uygun olarak 8 belirlenmiştir.
+
+Veri işleme ve gruplama işlemleri Spark üzerinde
+gerçekleştirilmiş, yalnızca hesaplanan küçük özet
+tablolar görselleştirme amacıyla Pandas'a aktarılmıştır.
+
+Bu yaklaşım, büyük veri setlerinin tamamının Python
+belleğine aktarılmasını önlemektedir.
+
+#### 2.2 Veri setlerinin yüklenmesi ve birleştirilmesi
+
+IEEE-CIS ve Credit Card Fraud veri setleri PySpark
+kullanılarak CSV formatında okunmuştur.
+
+| Veri seti | Satır | Sütun |
+|---|---:|---:|
+| IEEE-CIS Transaction | 590.540 | 394 |
+| IEEE-CIS Identity | 144.233 | 41 |
+| Credit Card Fraud | 284.807 | 31 |
+| Birleştirilmiş IEEE-CIS | 590.540 | 434 |
+
+IEEE-CIS veri setindeki işlem ve kimlik tabloları
+`TransactionID` ortak anahtarı üzerinden LEFT JOIN
+yöntemi kullanılarak birleştirilmiştir.
+
+```python
+df_ieee = transactions.join(
+    identity,
+    on="TransactionID",
+    how="left"
+)
+```
+
+**Neden LEFT JOIN kullanıldı?**
+
+Her finansal işlem için kimlik ve cihaz bilgisi
+bulunmamaktadır. INNER JOIN kullanılması durumunda
+kimlik bilgisi olmayan işlemler veri setinden
+çıkarılacaktı.
+
+LEFT JOIN kullanılarak 590.540 işlem kaydı korunmuş
+ve kimlik bilgisi bulunmayan alanlar NULL olarak
+bırakılmıştır.
+
+Ortak TransactionID sütunu bir kez tutulduğu için
+birleştirme sonucunda 394 + 41 - 1 = 434 sütun
+elde edilmiştir.
+
+Credit Card Fraud veri seti bağımsız bir karşılaştırma
+(baseline) veri seti olarak değerlendirilmiştir.
+
+#### 2.3 Veri tiplerinin düzenlenmesi
+
+CSV dosyalarından metin olarak okunan sayısal
+değişkenler analizlere uygun veri tiplerine
+dönüştürülmüştür.
+
+| Değişken | Veri tipi | Açıklama |
+|---|---|---|
+| isFraud | Integer | Dolandırıcılık etiketi |
+| TransactionDT | Long | İşlem zamanı |
+| TransactionAmt | Double | İşlem tutarı |
+| Class | Integer | Baseline hedef değişkeni |
+| Time | Double | Geçen süre |
+| Amount | Double | İşlem tutarı |
+
+Kategorik özellikler, sayısal büyüklük ifade
+etmedikleri için bu aşamada mevcut veri tiplerinde
+korunmuştur.
+
+#### 2.4 Sınıf dengesizliği analizi
+
+Finansal dolandırıcılık tespitinde karşılaşılan
+temel problemlerden biri sınıf dengesizliğidir
+(Class Imbalance).
+
+Spark'ın `groupBy()` ve `count()` fonksiyonları
+kullanılarak normal ve dolandırıcılık işlemlerinin
+dağılımları hesaplanmıştır.
+
+| Özellik | IEEE-CIS | Credit Card Fraud |
+|---|---:|---:|
+| Toplam işlem | 590.540 | 284.807 |
+| Normal işlem | 569.877 | 284.315 |
+| Dolandırıcılık | 20.663 | 492 |
+| Normal işlem oranı | %96,501 | %99,8273 |
+| Dolandırıcılık oranı | %3,499 | %0,1727 |
+
+![Sınıf Dağılımı](docs/figures/class_distribution.png)
+
+**Sonuçların değerlendirilmesi**
+
+Her iki veri setinde de belirgin bir sınıf
+dengesizliği bulunmaktadır.
+
+Örneğin Credit Card Fraud veri setinde bütün
+işlemleri normal olarak tahmin eden bir model
+yaklaşık %99,83 doğruluk elde edebilir. Ancak bu
+model hiçbir dolandırıcılık işlemini yakalayamaz
+ve Recall değeri sıfır olur.
+
+Bu nedenle model değerlendirme aşamasında Accuracy
+tek başına yeterli bir performans ölçütü değildir.
+
+Değerlendirmede kullanılacak metrikler:
+
+- **Precision:** Dolandırıcılık olarak tahmin edilen
+  işlemlerin ne kadarının gerçekten dolandırıcılık
+  olduğunu ölçer.
+- **Recall:** Gerçek dolandırıcılık işlemlerinin
+  ne kadarının yakalandığını ölçer.
+- **F1-Score:** Precision ve Recall değerlerinin
+  harmonik ortalamasıdır.
+- **PR-AUC:** Farklı karar eşiklerindeki Precision
+  ve Recall ilişkisini değerlendirir.
+
+#### 2.5 İşlem tutarı dağılımı analizi
+
+Normal ve dolandırıcılık işlemlerinin tutarları
+karşılaştırılarak işlem tutarının ayırt ediciliği
+incelenmiştir.
+
+Minimum, maksimum, ortalama, yaklaşık medyan,
+standart sapma ve çeyrek değerleri Spark üzerinden
+hesaplanmıştır.
+
+**IEEE-CIS işlem tutarı istatistikleri**
+
+| İstatistik | Normal | Dolandırıcılık |
+|---|---:|---:|
+| Minimum | 0,25 | 0,29 |
+| Maksimum | 31.937,39 | 5.191,00 |
+| Ortalama | 134,51 | 149,24 |
+| Medyan | 68,50 | 75,00 |
+| Standart sapma | 239,40 | 232,21 |
+| Q1 | 43,97 | 35,04 |
+| Q3 | 120,00 | 161,00 |
+
+**Credit Card Fraud işlem tutarı istatistikleri**
+
+| İstatistik | Normal | Dolandırıcılık |
+|---|---:|---:|
+| Minimum | 0,00 | 0,00 |
+| Maksimum | 25.691,16 | 2.125,87 |
+| Ortalama | 88,29 | 122,21 |
+| Medyan | 22,00 | 9,21 |
+| Standart sapma | 250,11 | 256,68 |
+| Q1 | 5,64 | 1,00 |
+| Q3 | 77,00 | 105,89 |
+
+**Neden logaritmik dönüşüm uygulandı?**
+
+İşlem tutarlarının geniş bir değer aralığına sahip
+olması, düşük tutarlı işlemlerin doğrusal ölçekte
+incelenmesini zorlaştırmaktadır.
+
+Credit Card Fraud veri setinde 1.825 adet sıfır
+tutarlı işlem tespit edilmiştir.
+
+Bu işlemlerin korunabilmesi amacıyla aşağıdaki
+logaritmik dönüşüm uygulanmıştır.
+
+```text
+Log_Tutar = log10(1 + İşlem Tutarı)
+```
+
+Her iki sınıftaki işlem sayılarının farklı olması
+nedeniyle histogramlar sınıf içi yüzdelik oranlar
+üzerinden oluşturulmuştur.
+
+![İşlem Tutarı Dağılımı](docs/figures/transaction_amount.png)
+
+**Sonuçların değerlendirilmesi**
+
+- IEEE-CIS veri setinde dolandırıcılık işlemlerinin
+  ortalama tutarı normal işlemlere göre yaklaşık
+  %10,95 daha yüksektir.
+- Credit Card Fraud veri setinde dolandırıcılık
+  işlemlerinin medyanının düşük olması, düşük tutarlı
+  işlemlerde de dolandırıcılık görülebildiğini
+  göstermektedir.
+- Normal ve dolandırıcılık işlemlerinin tutar
+  dağılımları belirli aralıklarda örtüşmektedir.
+
+Bu bulgular doğrultusunda işlem tutarının zamansal
+ve davranışsal özelliklerle birlikte
+değerlendirilmesine karar verilmiştir.
+
+#### 2.6 Zamansal dolandırıcılık analizi
+
+IEEE-CIS veri setindeki `TransactionDT` değişkeni,
+belirli bir referans zamanından itibaren geçen
+saniye bilgisini ifade etmektedir.
+
+Bu değişkenden göreli saat ve gün özellikleri
+türetilmiştir.
+
+```text
+Hour = floor(TransactionDT / 3600) mod 24
+
+Day = floor(TransactionDT / 86400)
+```
+
+Her zaman aralığı için dolandırıcılık oranı
+aşağıdaki formülle hesaplanmıştır.
+
+```text
+Fraud Oranı = (Dolandırıcılık Sayısı / Toplam İşlem) × 100
+```
+
+**Saat bazlı analiz**
+
+| Göreli saat | Toplam işlem | Fraud sayısı | Fraud oranı |
+|---|---:|---:|---:|
+| 07 | 3.704 | 393 | %10,61 |
+| 08 | 2.591 | 241 | %9,30 |
+| 09 | 2.479 | 223 | %9,00 |
+| 06 | 6.007 | 467 | %7,77 |
+| 05 | 9.701 | 682 | %7,03 |
+
+![Saat Bazlı Fraud Oranı](docs/figures/hourly_fraud_rate.png)
+
+En yüksek dolandırıcılık oranı göreli 7. saatte
+%10,61, en düşük oran ise göreli 13. saatte
+%2,29 olarak hesaplanmıştır.
+
+Bu iki zaman aralığındaki dolandırıcılık oranları
+arasında yaklaşık 4,64 kat fark bulunmaktadır.
+
+**Gün bazlı analiz**
+
+Toplam 182 günlük işlem dönemi incelenmiştir.
+
+| Göreli gün | Dolandırıcılık oranı |
+|---|---:|
+| 59 | %6,99 |
+| 117 | %6,38 |
+| 73 | %5,86 |
+| 65 | %5,70 |
+| 56 | %5,67 |
+
+Günlük dalgalanmaların etkisini azaltarak genel
+eğilimi incelemek amacıyla 7 günlük hareketli
+dolandırıcılık oranı hesaplanmıştır.
+
+```text
+7 Günlük Hareketli Oran =
+(Son 7 Günün Fraud Sayısı / Son 7 Günün Toplam İşlem Sayısı)
+× 100
+```
+
+Bu hesaplamada günlük işlem hacimleri dikkate
+alınmıştır.
+
+![Gün Bazlı Fraud Oranı](docs/figures/daily_fraud_rate.png)
+
+**Sonuçların değerlendirilmesi**
+
+- Dolandırıcılık oranları zaman içerisinde değişim
+  göstermektedir.
+- 59. günde dolandırıcılık oranı genel ortalamanın
+  yaklaşık iki katına ulaşmıştır.
+- Saat bilgisinin özellik mühendisliği aşamasında
+  değerlendirilmesine karar verilmiştir.
+
+> TransactionDT değişkeninin gerçek takvim
+> karşılığı bilinmediğinden elde edilen zaman
+> bilgileri göreli olarak yorumlanmıştır.
+
+#### 2.7 Eksik değer analizi
+
+Veri kalitesini değerlendirmek amacıyla her sütun
+için eksik değer sayısı ve eksiklik yüzdesi
+hesaplanmıştır.
+
+```text
+Eksiklik Oranı = (Eksik Kayıt Sayısı / Toplam Kayıt Sayısı) × 100
+```
+
+| İncelenen özellik | IEEE-CIS | Credit Card Fraud |
+|---|---:|---:|
+| Toplam sütun | 434 | 31 |
+| Eksik değeri olmayan sütun | 20 | 31 |
+| Eksik değer içeren sütun | 414 | 0 |
+| %50 ve üzeri eksiklik | 214 | 0 |
+| %70 ve üzeri eksiklik | 208 | 0 |
+| %80 ve üzeri eksiklik | 74 | 0 |
+| %90 ve üzeri eksiklik | 12 | 0 |
+| Tamamen boş sütun | 0 | 0 |
+
+IEEE-CIS veri setindeki sütunların yaklaşık
+%95,39'unda en az bir eksik değer bulunmaktadır.
+
+![Eksik Değer Analizi](docs/figures/missing_values.png)
+
+En yüksek eksiklik oranına sahip özellik %99,20
+ile `id_24` olarak belirlenmiştir.
+
+**Önemli özelliklerin eksiklik oranları**
+
+| Özellik | Eksiklik oranı |
+|---|---:|
+| TransactionID | %0 |
+| TransactionDT | %0 |
+| TransactionAmt | %0 |
+| ProductCD | %0 |
+| card1 | %0 |
+| isFraud | %0 |
+| addr1 | %11,13 |
+| P_emaildomain | %15,99 |
+| DeviceType | %76,16 |
+| R_emaildomain | %76,75 |
+| DeviceInfo | %79,91 |
+
+Kimlik tablosunda her işlem için kayıt bulunmaması,
+birleştirme sonrasında cihaz ve kimlik özelliklerinde
+yüksek eksiklik oranları oluşmasına katkıda bulunmuştur.
+
+#### 2.8 Kolon eleme stratejisi
+
+Başlangıç değerlendirme kriteri olarak %80 eksiklik
+eşiği belirlenmiştir.
+
+| Eksiklik oranı | Sütun sayısı | Strateji |
+|---|---:|---|
+| %0 | 20 | Koruma |
+| %0 üzeri ve %50 altı | 200 | Eksik değer yönetimi |
+| %50 ve üzeri, %80 altı | 140 | Bilgi değerini inceleme |
+| %80 ve üzeri | 74 | Eleme adayı |
+
+![Eksiklik Dağılımı](docs/figures/missing_distribution.png)
+
+%80 eksiklik kriterine göre toplam 434 sütunun
+74'ü eleme adayı olarak belirlenmiş, 360 sütun
+eşik altında kalmıştır.
+
+Bu kararın amaçları:
+
+- Hesaplama maliyetini azaltmak.
+- Yüksek eksikliğe sahip özelliklerin etkisini incelemek.
+- Veri temizleme sürecini yönetilebilir hale getirmek.
+- Potansiyel olarak anlamlı özellikleri korumak.
+
+Eksiklik bilgisinin kendisi de dolandırıcılık
+tespiti açısından ayırt edici olabileceğinden
+bu aşamada fiziksel olarak sütun silinmemiştir.
+
+%80 eşiği başlangıç kriteridir. Nihai özellik
+seçimi ve eksik değer doldurma işlemleri veri
+sızıntısını önlemek amacıyla eğitim verisi
+üzerinde belirlenecektir.
+
+#### 2.9 Karşılaşılan sorunlar ve çözümleri
+
+**Problem 1 – Python ve PySpark uyumluluğu**
+
+Python 3.12 ortamında PySpark'ın `toPandas()`
+işlemi sırasında aşağıdaki hata alınmıştır.
+
+```text
+ModuleNotFoundError: No module named 'distutils'
+```
+
+**Çözüm:** Spark üzerinde gruplama ve istatistiksel
+hesaplamalar gerçekleştirilmiş, yalnızca küçük
+özet sonuçlar `collect()` kullanılarak alınmış
+ve Pandas DataFrame yapısına dönüştürülmüştür.
+
+**Problem 2 – Sıfır tutarlı işlemler**
+
+Logaritmik dönüşüm sırasında sıfır değerlerinin
+matematiksel olarak doğrudan kullanılamaması
+problemiyle karşılaşılmıştır.
+
+**Çözüm:** `log10(1 + x)` dönüşümü uygulanarak
+sıfır tutarlı işlemler korunmuştur.
+
+**Problem 3 – Yüksek sınıf dengesizliği**
+
+Normal işlem sayısının dolandırıcılık işlemlerinden
+çok daha fazla olması, performans değerlendirmesinde
+yanıltıcı sonuçlara neden olabilmektedir.
+
+**Yaklaşım:** Model eğitimi aşamasında sınıf
+ağırlıklandırma yöntemleri, değerlendirme aşamasında
+ise Precision, Recall, F1-Score ve PR-AUC
+metrikleri kullanılacaktır.
+
+#### 2.10 Genel sonuç ve sonraki aşama
+
+Keşifsel veri analizi sonucunda finansal
+dolandırıcılık tespitinde işlem tutarı, işlem
+zamanı ve kullanıcı davranışlarının birlikte
+değerlendirilmesi gerektiği sonucuna ulaşılmıştır.
+
+Bir sonraki aşama olan özellik mühendisliği
+(Feature Engineering) sürecinde aşağıdaki
+özelliklerin oluşturulması değerlendirilecektir:
+
+- Logaritmik işlem tutarı
+- Saat ve döngüsel zaman özellikleri
+- Kullanıcı bazlı işlem sıklığı
+- Belirli zaman aralıklarındaki işlem sayısı
+- Kullanıcının geçmiş ortalama işlem tutarı
+- Geçmiş davranıştan sapma oranı
+- Eksik değer göstergeleri
+
+Kullanıcı geçmişine dayalı özellikler yalnızca
+ilgili işlemden önce gerçekleşen kayıtlar üzerinden
+hesaplanarak geleceğe ait bilgilerin modele
+sızması önlenecektir.
+
+---
 ## Ekip
 
 | Üye | Sorumluluk |
