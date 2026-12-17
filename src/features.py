@@ -118,8 +118,6 @@ def add_amount_features(df: DataFrame) -> DataFrame:
             ) / F.col("history_amount_std")
         ).otherwise(F.lit(0.0))
     )
-    
-
     return df
 def add_frequency_features(df: DataFrame) -> DataFrame:
     """
