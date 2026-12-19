@@ -1,0 +1,56 @@
+{
+    "model_version": "v1",
+    "spark_version": "3.5.3",
+    "random_seed": 42,
+    "dataset": "IEEE-CIS Fraud Detection",
+    "label_column": "isFraud",
+    "numeric_features": [
+        "log_amount",
+        "amount_zscore",
+        "amount_history_ready",
+        "txn_count_1h",
+        "txn_count_24h",
+        "time_since_last_txn",
+        "has_previous_txn",
+        "is_new_email_domain",
+        "is_new_device",
+        "is_unusual_hour",
+        "email_missing",
+        "device_missing",
+        "email_history_ready",
+        "device_history_ready",
+        "hour_history_ready"
+    ],
+    "categorical_features": [
+        "ProductCD"
+    ],
+    "chronological_split": {
+        "train_cutoff": 10434565,
+        "validation_cutoff": 13145590,
+        "train_count": 413088,
+        "validation_count": 88732,
+        "test_count": 88720
+    },
+    "class_weights": {
+        "normal": 0.5182282127068081,
+        "fraud": 14.21500344115623
+    },
+    "models": {
+        "logistic_regression": {
+            "path": "models/lr_v1",
+            "feature_vector_size": 22,
+            "validation_pr_auc": 0.11309499948398147,
+            "validation_roc_auc": 0.7451098046353306,
+            "training_time_seconds": 4.151283040991984
+        },
+        "gbt": {
+            "path": "models/gbt_v1",
+            "feature_vector_size": 16,
+            "tree_count": 30,
+            "validation_pr_auc": 0.1144311951114555,
+            "validation_roc_auc": 0.7612242769959401,
+            "training_time_seconds": 11.948777209006948
+        }
+    },
+    "test_set_used_for_model_fitting": false
+}

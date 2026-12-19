@@ -919,6 +919,148 @@ Bu aşamada oluşturulan veri seti, sonraki aşamada
 Spark MLlib ile gerçekleştirilecek model eğitiminde
 kullanılacaktır.
 
+### Aşama 4 — Spark MLlib Model Eğitimi
+
+Bu aşamada IEEE-CIS veri seti kullanılarak
+Spark MLlib ortamında finansal dolandırıcılık
+tespit modelleri eğitilmiştir.
+
+Logistic Regression referans model olarak,
+Gradient Boosted Trees ise ana model olarak
+seçilmiştir.
+
+#### 4.1 Eğitim Verisinin Hazırlanması
+
+Özellik mühendisliği aşamasında oluşturulan
+15 sayısal özelliğe ProductCD kategorik işlem
+türü bilgisi eklenmiştir.
+
+Nihai model eğitim veri seti 590.540 işlem ve
+21 sütundan oluşmaktadır.
+
+#### 4.2 Kronolojik Veri Ayrımı
+
+Rastgele veri ayrımı yerine TransactionDT
+sütununa dayalı kronolojik ayrım kullanılmıştır.
+
+| Veri grubu | İşlem sayısı | Veri oranı |
+|---|---:|---:|
+| Train | 413.088 | %69,9509 |
+| Validation | 88.732 | %15,0256 |
+| Test | 88.720 | %15,0235 |
+
+Eğitim ve doğrulama zaman sınırları sırasıyla
+10434565 ve 13145590 olarak belirlenmiştir.
+
+Veri gruplarının zaman aralıklarının çakışmadığı
+ve toplam işlem sayısının korunduğu doğrulanmıştır.
+
+#### 4.3 Sınıf Ağırlıklandırması
+
+Sınıf dengesizliğini yönetmek amacıyla Spark MLlib
+weightCol parametresi kullanılmıştır.
+
+| Sınıf | Eğitim işlemi | Sınıf ağırlığı |
+|---|---:|---:|
+| Normal | 398.558 | 0,518228 |
+| Fraud | 14.530 | 14,215003 |
+
+Dolandırıcılık işlemlerinin eğitimdeki ağırlığı
+normal işlemlerden yaklaşık 27,43 kat yüksektir.
+
+Her iki sınıfın toplam eğitim ağırlığı
+206.544 olarak dengelenmiştir.
+
+#### 4.4 Logistic Regression Baseline
+
+Pipeline:
+
+    StringIndexer → OneHotEncoder
+                  → VectorAssembler
+                  → LogisticRegression
+
+Model karşılaştırmaları için referans model
+olarak Logistic Regression eğitilmiştir.
+
+#### 4.5 Gradient Boosted Trees (GBTClassifier)
+
+Pipeline:
+
+    StringIndexer → VectorAssembler → GBTClassifier
+
+| Parametre | Değer |
+|---|---:|
+| Karar ağacı sayısı | 30 |
+| Maksimum derinlik | 5 |
+| maxBins | 32 |
+| Öğrenme adımı | 0.1 |
+| subsamplingRate | 0.8 |
+| seed | 42 |
+
+#### 4.6 Model Performans Karşılaştırması
+
+88.732 işlemden oluşan doğrulama veri setindeki
+model sonuçları:
+
+| Model | PR-AUC | ROC-AUC | Eğitim süresi |
+|---|---:|---:|---:|
+| Logistic Regression | 0.113095 | 0.745110 | 4.15 sn |
+| GBTClassifier | 0.114431 | 0.761224 | 11.95 sn |
+
+GBT modeli her iki doğrulama metriğinde de
+daha yüksek sonuç üretmiştir. Ancak PR-AUC
+iyileşmesi sınırlıdır.
+
+Bu metrikler bağımsız test sonuçları değildir.
+
+#### 4.7 Özellik Önem Analizi
+
+GBT modelinin göreli özellik önem dereceleri
+hesaplanmış ve görselleştirilmiştir.
+
+![GBT Özellik Önem Analizi](docs/figures/gbt_feature_importance.png)
+
+#### 4.8 Model Kaydı
+
+Eğitilen modeller Spark PipelineModel
+formatında kaydedilmiştir.
+
+- models/gbt_v1/
+- models/lr_v1/
+
+Model klasörleri mevcut .gitignore kuralları
+gereğince GitHub'a dahil edilmemektedir.
+
+#### 4.9 Model Yeniden Yükleme Testi
+
+| Model | Test işlemi | Uyumsuz tahmin | Uyum |
+|---|---:|---:|---:|
+| Logistic Regression | 1.000 | 0 | %100 |
+| GBTClassifier | 1.000 | 0 | %100 |
+
+Model kayıt ve yeniden yükleme işlemlerinin
+tahmin sonuçlarını değiştirmediği doğrulanmıştır.
+
+Bu uyum oranı model tahmin doğruluğu değildir.
+
+#### 4.10 Eğitim Metadata Bilgileri
+
+Model eğitim parametrelerine ilişkin bilgiler,
+zaman sınırları, sınıf ağırlıkları, özellik
+listesi ve doğrulama metrikleri JSON formatında
+saklanmıştır.
+
+#### 4.11 İlgili Dosyalar
+
+- [Model Eğitim Notebook](notebooks/03_model_training.ipynb)
+- [Model Eğitim Fonksiyonları](src/train_model.py)
+- [Model Eğitim Dokümantasyonu](docs/model_training.md)
+- [Model Eğitim Metadata](docs/model_training_metadata.json)
+
+Sonraki aşamada Precision, Recall, F1-Score,
+Confusion Matrix ve karar eşiği optimizasyonu
+gerçekleştirilecektir.
+
 ## Ekip
 
 | Üye | Sorumluluk |
