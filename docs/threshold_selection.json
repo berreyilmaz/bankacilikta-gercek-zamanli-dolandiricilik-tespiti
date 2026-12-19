@@ -1,0 +1,43 @@
+{
+    "model_version": "v1",
+    "selection_dataset": "validation",
+    "validation_count": 88732,
+    "selection_criterion": "maximum_f1",
+    "tie_break": "higher_threshold",
+    "decision_rule": "fraud_score >= threshold",
+    "primary_model": "gbt",
+    "models": {
+        "logistic_regression": {
+            "threshold": 0.712339658444545,
+            "validation_metrics": {
+                "Threshold": 0.712339658444545,
+                "Accuracy": 0.9068205382500113,
+                "Precision": 0.14363586808394657,
+                "Recall": 0.3469387755102041,
+                "F1": 0.20316114109483424,
+                "TN": 79410,
+                "FP": 6284,
+                "FN": 1984,
+                "TP": 1054,
+                "Alarm_Sayisi": 7338,
+                "Alarm_Orani": 0.08269846278681874
+            }
+        },
+        "gbt": {
+            "threshold": 0.7147783960651073,
+            "validation_metrics": {
+                "Threshold": 0.7147783960651073,
+                "Accuracy": 0.896418428526349,
+                "Precision": 0.1381013998353135,
+                "Recall": 0.38643844634628044,
+                "F1": 0.20348383742092035,
+                "TN": 78367,
+                "FP": 7327,
+                "FN": 1864,
+                "TP": 1174,
+                "Alarm_Sayisi": 8501,
+                "Alarm_Orani": 0.09580534643646035
+            }
+        }
+    }
+}

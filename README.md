@@ -1061,6 +1061,131 @@ Sonraki aşamada Precision, Recall, F1-Score,
 Confusion Matrix ve karar eşiği optimizasyonu
 gerçekleştirilecektir.
 
+### Aşama 5 — Model Değerlendirme ve Eşik Seçimi
+
+Bu aşamada Logistic Regression ve GBTClassifier
+modellerinin performansları detaylı olarak
+değerlendirilmiştir.
+
+Kaydedilmiş modeller yeniden yüklenmiş ve
+kronolojik veri grupları korunmuştur.
+
+#### 5.1 Model Değerlendirme Stratejisi
+
+- Eğitim veri seti: 413.088 işlem
+- Doğrulama veri seti: 88.732 işlem
+- Bağımsız test veri seti: 88.720 işlem
+
+Alarm eşikleri yalnızca doğrulama veri seti
+üzerinde belirlenmiştir.
+
+Bağımsız test verisi model eğitiminde veya
+eşik seçiminde kullanılmamıştır.
+
+#### 5.2 Precision-Recall Eğrisi
+
+![Precision-Recall Eğrisi](docs/figures/precision_recall_curve.png)
+
+Sınıf dengesizliği nedeniyle PR-AUC metriğine
+öncelik verilmiştir.
+
+#### 5.3 Alarm Eşiği Optimizasyonu
+
+Maksimum F1 kriterine göre her iki modelin
+optimal alarm eşikleri belirlenmiştir.
+
+| Model | Varsayılan eşik | Seçilen eşik |
+|---|---:|---:|
+| Logistic Regression | 0.5 | 0.712340 |
+| GBTClassifier | 0.5 | 0.714778 |
+
+![Alarm Eşiği Analizi](docs/figures/threshold_analysis.png)
+
+GBT modelinin doğrulama verisindeki F1 skoru
+0.154457 değerinden 0.203484 değerine yükselmiştir.
+
+Yanlış alarm sayısı 19.748'den 7.327'ye düşmüştür.
+
+Bununla birlikte Recall değeri %62,77'den
+%38,64'e gerilemiştir.
+
+Eşik seçimi yanlış alarm ve kaçırılan
+dolandırıcılık işlemleri arasındaki denge
+esas alınarak gerçekleştirilmiştir.
+
+#### 5.4 Nihai Test Performansı
+
+| Metrik | Logistic Regression | GBTClassifier |
+|---|---:|---:|
+| PR-AUC | 0.091206 | 0.116529 |
+| ROC-AUC | 0.746366 | 0.763061 |
+| Precision | 0.121765 | 0.132424 |
+| Recall | 0.351212 | 0.426494 |
+| F1-Score | 0.180835 | 0.202098 |
+| Accuracy | 0.888999 | 0.882518 |
+
+![Model Karşılaştırması](docs/figures/model_comparison.png)
+
+![ROC Eğrisi](docs/figures/roc_curve.png)
+
+GBT modeli PR-AUC, ROC-AUC, Precision, Recall
+ve F1 metriklerinde Logistic Regression
+modelinden daha yüksek sonuç üretmiştir.
+
+#### 5.5 Karmaşıklık Matrisi
+
+| Ölçüm | Logistic Regression | GBTClassifier |
+|---|---:|---:|
+| Doğru negatif | 77.785 | 76.977 |
+| Yanlış pozitif | 7.840 | 8.648 |
+| Yanlış negatif | 2.008 | 1.775 |
+| Doğru pozitif | 1.087 | 1.320 |
+
+![Karmaşıklık Matrisi](docs/figures/confusion_matrices.png)
+
+GBT modeli bağımsız test veri setindeki
+3.095 dolandırıcılık işleminin 1.320 tanesini
+yakalamıştır.
+
+#### 5.6 Seçilen Model ve Alarm Eşiği
+
+- Ana model: GBTClassifier
+- Model konumu: models/gbt_v1/
+- Alarm eşiği: 0.7147783960651073
+- Eşik seçim kriteri: Maximum Validation F1
+
+Karar kuralı:
+
+    fraud_score >= 0.7147783960651073
+
+Streaming Pipeline aşamasında risk skoru
+bu eşikle karşılaştırılarak alarm üretilecektir.
+
+Varsayılan prediction sütunu yerine fraud
+olasılık skoruna seçilen eşik uygulanmalıdır.
+
+#### 5.7 Değerlendirme ve Sınırlılıklar
+
+GBT modeli referans modele göre daha başarılı
+olmasına rağmen yanlış alarm ve kaçırılan
+dolandırıcılık sayıları halen yüksektir.
+
+Sistem akademik bir prototip olarak
+değerlendirilmektedir.
+
+Gerçek bankacılık ortamı için ek model
+optimizasyonu, maliyet odaklı eşik seçimi,
+olasılık kalibrasyonu ve canlı sistem
+performans testleri gerekmektedir.
+
+#### 5.8 İlgili Dosyalar
+
+- [Model Değerlendirme Notebook](notebooks/04_model_evaluation.ipynb)
+- [Model Değerlendirme Fonksiyonları](src/evaluate_model.py)
+- [Detaylı Değerlendirme Dokümantasyonu](docs/model_evaluation.md)
+- [Nihai Model Sonuçları](docs/model_evaluation_results.json)
+- [Alarm Eşiği Bilgileri](docs/threshold_selection.json)
+
 ## Ekip
 
 | Üye | Sorumluluk |
