@@ -1,0 +1,38 @@
+{
+  "index_patterns": ["transactions-*"],
+  "template": {
+    "settings": {
+      "number_of_shards": 1,
+      "number_of_replicas": 0
+    },
+    "mappings": {
+      "dynamic": false,
+      "properties": {
+        "transaction_id":      { "type": "long" },
+        "user_id":             { "type": "keyword" },
+        "transaction_dt":      { "type": "long" },
+        "produced_at":         { "type": "date", "format": "strict_date_optional_time||epoch_millis" },
+        "scored_at":           { "type": "date", "format": "strict_date_optional_time||epoch_millis" },
+        "amount":              { "type": "double" },
+        "product_cd":          { "type": "keyword" },
+        "card1":               { "type": "integer" },
+        "addr1":               { "type": "integer" },
+        "p_emaildomain":       { "type": "keyword" },
+        "device_info":         { "type": "keyword" },
+        "amount_zscore":       { "type": "double" },
+        "txn_count_1h":        { "type": "integer" },
+        "txn_count_24h":       { "type": "integer" },
+        "time_since_last_txn": { "type": "double" },
+        "is_new_device":       { "type": "integer" },
+        "is_new_email_domain": { "type": "integer" },
+        "is_unusual_hour":     { "type": "integer" },
+        "fraud_score":         { "type": "float" },
+        "risk_score":          { "type": "float" },
+        "risk_level":          { "type": "keyword" },
+        "is_alert":            { "type": "boolean" },
+        "is_fraud":            { "type": "integer" },
+        "latency_ms":          { "type": "long" }
+      }
+    }
+  }
+}

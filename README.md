@@ -160,11 +160,11 @@ Cassandra ve Elasticsearch'ün hazır olması 1–2 dakika sürer.
 | Elasticsearch | http://localhost:9200 |
 | Kibana | http://localhost:5601 |
 
-### 5. Kafka topic'lerini ve Cassandra keyspace'ini oluştur
+### 5. Kafka topic'lerini, Cassandra şemasını ve Elasticsearch template'ini oluştur
 ```bash
-./infra/create_topics.sh
-docker exec cassandra cqlsh -e "CREATE KEYSPACE IF NOT EXISTS fraud WITH replication = {'class': 'SimpleStrategy', 'replication_factor': 1};"
+./infra/init_schemas.sh
 ```
+Çıktının sonunda `=== Tum semalar hazir ===` görünmelidir. Komut tekrar çalıştırılabilir (mevcut yapıları bozmaz).
 
 ### 6. Bağlantıları test et
 ```bash
@@ -1252,6 +1252,64 @@ performans testleri gerekmektedir.
 | Partition dağılımı (20 mesaj) | P0: 7, P1: 10, P2: 3 |
 
 **Karşılaşılan sorun:** Docker Desktop kapalıyken `failed to connect to the docker API` hatası alındı → Docker Desktop açılıp `docker compose up -d` ile servisler yeniden başlatıldı. Ayrıca 1. aşamadaki test mesajı topic'ten temizlemek için `transactions` silinip yeniden oluşturuldu.
+
+### Aşama 7 — Cassandra ve Elasticsearch Şemaları
+
+**Amaç:** Streaming işinin ürettiği skorlanmış işlemlerin saklanacağı yapıları tasarlamak.
+
+**Dosyalar:** [`infra/cassandra/schema.cql`](infra/cassandra/schema.cql), [`infra/elasticsearch/transactions_template.json`](infra/elasticsearch/transactions_template.json), [`infra/init_schemas.sh`](infra/init_schemas.sh)
+
+#### 7.1 Saklanan kayıt
+
+| Grup | Alanlar |
+|---|---|
+| Kimlik | `transaction_id`, `user_id` |
+| Zaman | `transaction_dt` (göreli saniye), `produced_at`, `scored_at` |
+| İşlem | `amount`, `product_cd`, `card1`, `addr1`, `p_emaildomain`, `device_info` |
+| Özellikler | `amount_zscore`, `txn_count_1h`, `txn_count_24h`, `time_since_last_txn`, `is_new_device`, `is_new_email_domain`, `is_unusual_hour` |
+| Skor | `fraud_score` (0–1), `risk_score` (0–100), `risk_level`, `is_alert` |
+| Değerlendirme | `is_fraud` (gerçek etiket), `latency_ms` |
+
+- **Özellikler neden saklanıyor?** Bir alarmın *neden* üretildiğini açıklayabilmek için (ör. "son 1 saatte 12 işlem, yeni cihaz").
+- **Zaman ekseni neden `scored_at`?** `TransactionDT` göreli bir değerdir ve gerçek bir tarihe karşılık gelmez; dashboard, işlemin sistemde skorlandığı gerçek zamana göre çizilir.
+
+#### 7.2 Cassandra: sorguya göre tablo tasarımı
+
+Cassandra'da önce sorgu belirlenir, tablo o sorguya göre tasarlanır (**query-driven modeling**). Her sorgu için ayrı tablo oluşturulur.
+
+| Sorgu | Tablo | Partition key | Clustering (sıralama) |
+|---|---|---|---|
+| "Bu kullanıcının son N işlemi" | `transactions_by_user` | `user_id` | `transaction_dt DESC, transaction_id DESC` |
+| "Bugünün alarmları, en yenisi önce" | `fraud_alerts_by_day` | `alert_date` | `scored_at DESC, transaction_id DESC` |
+
+- **Partition key:** Verinin hangi düğümde tutulacağını belirler; aynı kullanıcının tüm işlemleri diskte yan yana durur.
+- **Clustering key (DESC):** Partition içindeki sıralama; en yeni işlem en başta olduğundan "son N işlem" sorgusu yalnızca ilk N satırı okur.
+- **`transaction_id` clustering key'de:** Aynı kullanıcının aynı saniyedeki iki işlemi birbirinin üzerine yazılmasın diye primary key'i benzersiz yapar.
+- **`card_id` yerine `user_id`:** Producer ve özellik koduyla tutarlılık için kullanıcı anahtarı (`card1 + addr1`) partition key olarak seçildi.
+
+**Test:** Bir kullanıcıya `transaction_dt` = 100, 300, 200 sırasıyla üç işlem yazıldı; `LIMIT 2` sorgusu **300 ve 200**'ü (en yeni iki işlem) doğru sırayla döndürdü.
+
+#### 7.3 Elasticsearch: index template
+
+- **Index template** (`transactions-template`): Adı `transactions-` ile başlayan her yeni index'e (ör. günlük `transactions-2026.12.21`) aynı mapping'i otomatik uygular.
+- **Neden açık mapping?** Dynamic mapping alan tipini ilk gelen veriden tahmin eder; ör. ilk `fraud_score` değeri `0` gelirse alanı tam sayı (`long`) sanır.
+
+| Tip | Kullanım | Alanlar |
+|---|---|---|
+| `keyword` | Tam eşleşme, filtreleme, gruplama | `user_id`, `risk_level`, `product_cd`, `p_emaildomain`, `device_info` |
+| `float` / `double` | Ondalıklı sayı, ortalama, histogram | `fraud_score`, `risk_score`, `amount`, `amount_zscore` |
+| `date` | Zaman ekseni | `scored_at`, `produced_at` |
+| `boolean` | Evet/hayır filtresi | `is_alert` |
+
+Ayarlar:
+- `number_of_replicas: 0` → tek düğümde replika tutulamayacağı için; küme sağlığı **green**.
+- `dynamic: false` → mapping'de olmayan alanlar hata vermez, kaydedilir ama indekslenmez; şema bozulmaz.
+- Tarih formatı `strict_date_optional_time||epoch_millis` → hem ISO metni hem milisaniye kabul edilir.
+
+**Test:** `fraud_score: 0` içeren bir belge yazıldı; tip yine **float** olarak atandı, index sağlığı **green**.
+
+#### 7.4 Tek komutla kurulum
+`infra/init_schemas.sh` Kafka topic'lerini, Cassandra şemasını ve ES template'ini sırayla kurar. Tüm komutlar `IF NOT EXISTS` mantığıyla yazıldığı için tekrar çalıştırılabilir.
 
 
 ## Ekip
