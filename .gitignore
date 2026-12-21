@@ -19,4 +19,4 @@ __pycache__/
 # Gizli bilgiler
 kaggle.json
 .env
-venv/
+venv/logs/
