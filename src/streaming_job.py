@@ -1,16 +1,19 @@
 """
 Gercek zamanli dolandiricilik tespiti - Structured Streaming isi
-Surum 1: kural tabanli risk skoru (model #10'da eklenecek)
+Surum 2: MLlib modeli + kural skoru (hibrit risk skoru)
 
 Kullanim (proje klasorunde, venv acik):
     python src/streaming_job.py
-    python src/streaming_job.py --trigger 2 --starting-offsets latest
+    python src/streaming_job.py --model models/gbt_v1 --trigger 2
 """
 import argparse
+import json
 import time
 from datetime import datetime, timezone
 from itertools import groupby
 
+from pyspark.ml import PipelineModel
+from pyspark.ml.functions import vector_to_array
 from pyspark.sql import SparkSession, functions as F, types as T
 
 from feature_state import UserFeatureState
@@ -37,8 +40,7 @@ MESSAGE_SCHEMA = T.StructType([
     T.StructField("produced_at", T.LongType()),
 ])
 
-# ---------- Kural tabanli risk skoru ----------
-# (kural adi, kosul, puan)
+# ---------- Kural skoru (0-100) ----------
 RULES = [
     ("tutar_sapmasi",    lambda f: bool(f["amount_history_ready"]) and (f["amount_zscore"] or 0) >= 3, 30),
     ("yogun_islem_1s",   lambda f: f["txn_count_1h"] >= 3, 25),
@@ -46,8 +48,13 @@ RULES = [
     ("yeni_email",       lambda f: f["is_new_email_domain"] == 1, 15),
     ("alisilmadik_saat", lambda f: f["is_unusual_hour"] == 1, 15),
 ]
-ALERT_THRESHOLD = 50   # >= 50 -> Yuksek (alarm)
-MEDIUM_THRESHOLD = 25  # 25-49 -> Orta
+
+# ---------- Hibrit risk skoru ----------
+MODEL_WEIGHT = 0.8
+RULE_WEIGHT = 0.2
+HIGH_THRESHOLD = 70    # >= 70 -> Yuksek (alarm)
+MEDIUM_THRESHOLD = 40  # 40-69 -> Orta
+MODEL_THRESHOLD = 0.7147783960651073  # Asama 5: validation max F1 esigi (gbt_v1)
 
 # ---------- Cikti semasi (Cassandra + Elasticsearch) ----------
 RECORD_SCHEMA = T.StructType([
@@ -81,25 +88,71 @@ CASSANDRA_COLS = [f.name for f in RECORD_SCHEMA.fields if f.name != "triggered_r
 ALERT_COLS = ["alert_date", "scored_at", "transaction_id", "user_id", "amount",
               "fraud_score", "risk_score", "risk_level", "is_fraud"]
 
-# Kullanici bazli ozellik gecmisi (driver bellegi): user_id -> UserFeatureState
-USER_STATES = {}
+# main() icinde doldurulur
+MODEL = None
+NUMERIC_FEATURES = []
+CATEGORICAL_FEATURES = []
+FEATURE_SCHEMA = None
+
+USER_STATES = {}  # user_id -> UserFeatureState (driver bellegi)
 TOTALS = {"islem": 0, "alarm": 0, "atlanan": 0}
+
+
+def load_model(model_path, metadata_path):
+    """Modeli ve modelin bekledigi kolon listesini yukler."""
+    global MODEL, NUMERIC_FEATURES, CATEGORICAL_FEATURES, FEATURE_SCHEMA
+    with open(metadata_path) as fh:
+        meta = json.load(fh)
+    NUMERIC_FEATURES = meta["numeric_features"]
+    CATEGORICAL_FEATURES = meta["categorical_features"]
+    FEATURE_SCHEMA = T.StructType(
+        [T.StructField("transaction_id", T.LongType())]
+        + [T.StructField(c, T.DoubleType()) for c in NUMERIC_FEATURES]
+        + [T.StructField(c, T.StringType()) for c in CATEGORICAL_FEATURES]
+    )
+    MODEL = PipelineModel.load(model_path)
+    print(f"Model yuklendi: {model_path} | {len(NUMERIC_FEATURES)} sayisal + "
+          f"{len(CATEGORICAL_FEATURES)} kategorik ozellik")
 
 
 def score_rules(f):
     fired = [name for name, cond, _ in RULES if cond(f)]
-    score = float(sum(points for name, _, points in RULES if name in fired))
-    if score >= ALERT_THRESHOLD:
-        level = "Yuksek"
-    elif score >= MEDIUM_THRESHOLD:
-        level = "Orta"
-    else:
-        level = "Dusuk"
-    return score, level, fired
+    rule_score = float(sum(points for name, _, points in RULES if name in fired))
+    return rule_score, fired
 
 
-def build_record(txn, f, scored_at):
-    risk_score, level, fired = score_rules(f)
+def risk_level(score):
+    if score >= HIGH_THRESHOLD:
+        return "Yuksek"
+    if score >= MEDIUM_THRESHOLD:
+        return "Orta"
+    return "Dusuk"
+
+
+def model_scores(spark, computed):
+    """Her islem icin modelin fraud olasiligini hesaplar: {TransactionID: olasilik}."""
+    rows = []
+    for txn, f in computed:
+        row = {"transaction_id": txn["TransactionID"]}
+        for c in NUMERIC_FEATURES:
+            row[c] = float(f[c] or 0.0)
+        for c in CATEGORICAL_FEATURES:
+            row[c] = txn[c]
+        rows.append(row)
+    feat_df = spark.createDataFrame(rows, FEATURE_SCHEMA)
+    scored = (MODEL.transform(feat_df)
+              .select("transaction_id",
+                      vector_to_array("probability")[1].alias("fraud_score"))
+              .collect())
+    return {r["transaction_id"]: float(r["fraud_score"]) for r in scored}
+
+
+def build_record(txn, f, fraud_score, scored_at):
+    rule_score, fired = score_rules(f)
+    risk = round(MODEL_WEIGHT * fraud_score * 100 + RULE_WEIGHT * rule_score, 2)
+    # Alarm: dogrulanmis model esigi VEYA hibrit risk >= 70
+    is_alert = fraud_score >= MODEL_THRESHOLD or risk >= HIGH_THRESHOLD
+    level = "Yuksek" if is_alert else risk_level(risk)
     produced_at = datetime.fromtimestamp(txn["produced_at"] / 1000, tz=timezone.utc)
     return {
         "transaction_id": txn["TransactionID"],
@@ -120,10 +173,10 @@ def build_record(txn, f, scored_at):
         "is_new_device": int(f["is_new_device"]),
         "is_new_email_domain": int(f["is_new_email_domain"]),
         "is_unusual_hour": int(f["is_unusual_hour"]),
-        "fraud_score": None,  # model #10'da eklenecek
-        "risk_score": risk_score,
+        "fraud_score": fraud_score,
+        "risk_score": risk,
         "risk_level": level,
-        "is_alert": risk_score >= ALERT_THRESHOLD,
+        "is_alert": is_alert,
         "is_fraud": txn["isFraud"],
         "latency_ms": int((scored_at - produced_at).total_seconds() * 1000),
         "triggered_rules": fired,
@@ -147,7 +200,6 @@ def process_batch(batch_df, batch_id):
         try:
             results = state.process_timestamp_group(dt, group)
         except ValueError:
-            # Kullanicinin gecmisinden eski islem (or. producer bastan calistirildi)
             TOTALS["atlanan"] += len(group)
             continue
         by_id = {r["TransactionID"]: r for r in results}
@@ -157,11 +209,13 @@ def process_batch(batch_df, batch_id):
     if not computed:
         return
 
-    # 3) Kural skoru
-    scored_at = datetime.now(timezone.utc)
-    records = [build_record(t, f, scored_at) for t, f in computed]
-
     spark = batch_df.sparkSession
+
+    # 3) Model skoru + kural skoru -> hibrit risk skoru
+    scores = model_scores(spark, computed)
+    scored_at = datetime.now(timezone.utc)
+    records = [build_record(t, f, scores[t["TransactionID"]], scored_at) for t, f in computed]
+
     df = spark.createDataFrame(records, RECORD_SCHEMA).cache()
 
     # 4) Cassandra: tum islemler
@@ -177,7 +231,7 @@ def process_batch(batch_df, batch_id):
            .options(keyspace="fraud", table="fraud_alerts_by_day").mode("append").save())
         (alerts.select(
             F.col("user_id").alias("key"),
-            F.to_json(F.struct("transaction_id", "user_id", "amount", "risk_score",
+            F.to_json(F.struct("transaction_id", "user_id", "amount", "fraud_score", "risk_score",
                                "risk_level", "triggered_rules", "scored_at", "is_fraud")).alias("value"))
            .write.format("kafka")
            .option("kafka.bootstrap.servers", KAFKA)
@@ -195,13 +249,16 @@ def process_batch(batch_df, batch_id):
     TOTALS["islem"] += n
     TOTALS["alarm"] += n_alert
     avg_latency = sum(r["latency_ms"] for r in records) / n
-    print(f"[batch {batch_id}] islem={n} alarm={n_alert} ort_gecikme={avg_latency:.0f} ms "
-          f"sure={time.time() - t0:.2f} sn | TOPLAM islem={TOTALS['islem']} "
-          f"alarm={TOTALS['alarm']} atlanan={TOTALS['atlanan']} kullanici={len(USER_STATES)}")
+    avg_score = sum(r["fraud_score"] for r in records) / n
+    print(f"[batch {batch_id}] islem={n} alarm={n_alert} ort_model_skoru={avg_score:.3f} "
+          f"ort_gecikme={avg_latency:.0f} ms sure={time.time() - t0:.2f} sn | "
+          f"TOPLAM islem={TOTALS['islem']} alarm={TOTALS['alarm']} atlanan={TOTALS['atlanan']}")
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Fraud streaming skorlama isi")
+    ap = argparse.ArgumentParser(description="Fraud streaming skorlama isi (model + kural)")
+    ap.add_argument("--model", default="models/gbt_v1")
+    ap.add_argument("--metadata", default="docs/model_training_metadata.json")
     ap.add_argument("--trigger", type=int, default=2, help="micro-batch araligi (sn)")
     ap.add_argument("--starting-offsets", default="latest", choices=["latest", "earliest"])
     ap.add_argument("--checkpoint", default="checkpoints/streaming_job")
@@ -220,6 +277,8 @@ def main():
              .config("spark.es.nodes.wan.only", "true")
              .getOrCreate())
     spark.sparkContext.setLogLevel("WARN")
+
+    load_model(args.model, args.metadata)
 
     raw = (spark.readStream.format("kafka")
            .option("kafka.bootstrap.servers", KAFKA)

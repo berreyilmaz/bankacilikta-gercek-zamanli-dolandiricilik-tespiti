@@ -9,3 +9,4 @@ confluent-kafka
 cassandra-driver
 elasticsearch>=8,<9
 kaggle
+setuptools
