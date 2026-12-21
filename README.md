@@ -1390,6 +1390,57 @@ checkpoints/streaming_job (Kafka offset'leri)
 - **State driver belleğinde:** Spark yeniden başlatılırsa kullanıcı geçmişleri sıfırlanır (checkpoint yalnızca Kafka offset'lerini saklar). Üretim ortamında `applyInPandasWithState` gibi Spark'ın kendi state yönetimi veya Cassandra'dan profil okuma kullanılmalıdır.
 - **Tek driver:** Tüm özellik hesabı driver'da yapılır; çok yüksek hacimde ölçeklenmez.
 
+### Aşama 9 — Streaming'e MLlib Modelinin Entegrasyonu
+
+**Amaç:** Arkadaşımızın eğittiği GBT modelini (`models/gbt_v1`) streaming işine ekleyip her işlem için model olasılığı ve hibrit risk skoru üretmek.
+
+**Dosya:** [`src/streaming_job.py`](src/streaming_job.py) (Sürüm 2)
+
+#### 9.1 Modelin yüklenmesi
+- Model Spark başlarken **bir kez** `PipelineModel.load()` ile yüklenir; her batch'te yeniden yüklenmez.
+- Modelin beklediği kolonlar `docs/model_training_metadata.json` dosyasından **otomatik** okunur: 15 sayısal özellik + `ProductCD`.
+- Model ve metadata yolu parametredir → yeni model için kod değişmez:
+  ```bash
+  python src/streaming_job.py --model models/gbt_v2 --metadata docs/model_training_metadata_v2.json
+  ```
+- Model olasılığı, `probability` vektörünün fraud sınıfına ait ikinci elemanından alınır (`fraud_score`, 0–1).
+
+#### 9.2 Hibrit risk skoru
+
+```
+risk_score = 0,8 × (fraud_score × 100) + 0,2 × kural_skoru     (0–100)
+```
+
+| Seviye | Koşul |
+|---|---|
+| Düşük | risk < 40 |
+| Orta | 40 ≤ risk < 70 |
+| **Yüksek (alarm)** | `fraud_score ≥ 0,7148` **veya** risk ≥ 70 |
+
+#### 9.3 Alarm kuralı neden değiştirildi?
+İlk denemede alarm yalnızca `risk ≥ 70` ile verildi. 1000 işlemde **hiç alarm üretilmedi**:
+- En yüksek model skoru 0,846 → formülde `0,8 × 84,6 = 67,7` puan; kurallar eklense de 70'e nadiren ulaşılıyor.
+- Formül, modelin doğrulama verisinde seçilen eşiğinden (0,7148) çok daha katı.
+
+Bu nedenle alarm kararı, Aşama 5'te **doğrulama verisinde maksimum F1 ile seçilen model eşiğine** bağlandı. Hibrit risk skoru korunarak işlemleri sıralamak ve dashboard'da göstermek için kullanılır.
+
+#### 9.4 Uçtan uca test (1000 işlem, 50 işlem/sn, 34 gerçek fraud)
+
+| Ölçüt | Kural tabanlı (Aşama 8) | Formül (risk ≥ 70) | **Model eşiği (son hâl)** |
+|---|---:|---:|---:|
+| Alarm | 5 | 0 | **57** |
+| Doğru alarm | 0 | 0 | **14** |
+| Precision | %0 | – | **%24,6** |
+| Recall | %0 | %0 | **%41,2** |
+
+- Seviye dağılımı: Düşük 782 · Orta 161 · Yüksek 57
+- Ortalama uçtan uca gecikme: ~1,3 sn
+- **Streaming'deki recall (%41,2), offline test sonucuyla (%42,6) neredeyse aynı** → özelliklerin streaming'de batch ile tutarlı hesaplandığını doğrular.
+- 1000 işlemlik örnek küçük olduğundan precision'daki fark (%24,6 – offline %13,2) tesadüfi olabilir.
+
+#### 9.5 Karşılaşılan sorun
+- `ModuleNotFoundError: No module named 'distutils'` → Python 3.12+ sürümlerinde `distutils` kaldırıldı; `pyspark.ml` hâlâ kullandığı için `setuptools` paketi kuruldu ve `requirements.txt`'ye eklendi.
+
 ## Ekip
 
 | Üye | Sorumluluk |
