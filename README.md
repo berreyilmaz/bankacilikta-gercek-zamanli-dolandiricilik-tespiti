@@ -1311,6 +1311,84 @@ Ayarlar:
 #### 7.4 Tek komutla kurulum
 `infra/init_schemas.sh` Kafka topic'lerini, Cassandra şemasını ve ES template'ini sırayla kurar. Tüm komutlar `IF NOT EXISTS` mantığıyla yazıldığı için tekrar çalıştırılabilir.
 
+### Aşama 8 — Streaming Skorlama İşi (Kural Tabanlı Sürüm)
+
+**Amaç:** Kafka'dan gelen işlemleri gerçek zamanlı okuyup kullanıcı bazlı özellikleri hesaplamak, kural tabanlı risk skoru üretmek ve sonuçları Cassandra, Elasticsearch ve alarm topic'ine yazmak.
+
+**Dosya:** [`src/streaming_job.py`](src/streaming_job.py)
+
+#### 8.1 Mimari
+
+```
+Kafka (transactions)
+   │ readStream
+   ▼
+from_json → event_time → withWatermark + dropDuplicatesWithinWatermark
+   │
+   ▼ foreachBatch (2 sn'de bir micro-batch)
+   ├─ 1. İşlemler TransactionDT'ye göre sıralanır
+   ├─ 2. Kullanıcı bazlı özellikler (feature_state.py → UserFeatureState)
+   ├─ 3. Kural skoru → risk_score, risk_level, is_alert, triggered_rules
+   ├─ 4. Cassandra: transactions_by_user + fraud_alerts_by_day
+   ├─ 5. Elasticsearch: transactions-YYYY.MM.dd
+   └─ 6. Kafka: fraud-alerts
+   │
+   ▼
+checkpoints/streaming_job (Kafka offset'leri)
+```
+
+#### 8.2 Teknik kararlar
+
+| Karar | Açıklama |
+|---|---|
+| **`from_json` + şema** | JSON mesajlar producer ile aynı şemaya göre tipli kolonlara çevrilir; bozuk mesajlar filtrelenir |
+| **`withWatermark` + `dropDuplicatesWithinWatermark`** | Aynı `TransactionID` 1 dakika içinde tekrar gelirse atılır (Spark 3.5 özelliği) |
+| **Micro-batch (`trigger = 2 sn`)** | Her 2 saniyede o aralıkta gelen işlemler topluca işlenir |
+| **`foreachBatch`** | Tek micro-batch üç farklı hedefe (Cassandra, ES, Kafka) yazılır |
+| **Özellik state'i driver'da** | `user_id → UserFeatureState` sözlüğü; batch hesaplamayla %100 uyumlu olduğu doğrulanmış sınıf doğrudan kullanılır |
+| **Sıralama + gruplama** | İşlemler `(TransactionDT, user_id)` gruplarıyla `process_timestamp_group`'a verilir; aynı saniyedeki işlemler birbirini etkilemez |
+| **Idempotent yazım** | Cassandra primary key ve ES `es.mapping.id = transaction_id` sayesinde aynı işlem tekrar yazılırsa kopya oluşmaz |
+| **Checkpoint** | Spark yeniden başlatıldığında Kafka'da kaldığı offset'ten devam eder |
+
+#### 8.3 Kural tabanlı risk skoru
+
+| Kural | Koşul | Puan |
+|---|---|---:|
+| `tutar_sapmasi` | `amount_zscore ≥ 3` (geçmiş yeterliyse) | 30 |
+| `yogun_islem_1s` | `txn_count_1h ≥ 3` | 25 |
+| `yeni_cihaz` | `is_new_device = 1` | 15 |
+| `yeni_email` | `is_new_email_domain = 1` | 15 |
+| `alisilmadik_saat` | `is_unusual_hour = 1` | 15 |
+
+- **Risk skoru** = tetiklenen kuralların puan toplamı (0–100)
+- **Seviye:** Düşük (< 25), Orta (25–49), **Yüksek (≥ 50) → alarm**
+- Alarm için en az iki güçlü sinyal gerekir; üç zayıf davranış sinyali (45) tek başına alarm üretmez.
+- Tetiklenen kurallar `triggered_rules` alanında saklanır → **açıklanabilirlik**.
+- Eşikler sezgiseldir (doğrulanmamış); model sürümünde alarm kararı doğrulanmış model eşiğine geçecektir.
+
+#### 8.4 Uçtan uca test (1000 işlem, 50 işlem/sn)
+
+| Kontrol | Sonuç |
+|---|---|
+| Gönderilen işlem | 1000 (646 farklı kullanıcı, %3,4 fraud) |
+| Cassandra `transactions_by_user` | 1000 |
+| Elasticsearch belge sayısı | 1000 |
+| Risk seviyeleri | Düşük 930 · Orta 65 · Yüksek 5 |
+| Tetiklenen kurallar | yeni_email 73 · yogun_islem_1s 42 · alisilmadik_saat 38 · tutar_sapmasi 28 |
+| Alarm (Cassandra + `fraud-alerts`) | 5 |
+| Ortalama uçtan uca gecikme | 1263 ms |
+
+**Değerlendirme:**
+- **Gecikme:** 2 sn'lik trigger nedeniyle işlem ortalama ~1 sn sıra bekler; kalan ~0,3 sn işleme ve yazma süresidir.
+- **Kurallar tek başına yetersiz:** 5 alarmın 5'i yanlış alarm, gerçek fraud işlemlerinin hiçbiri yakalanamadı → model entegrasyonu için gerekçe (kural tabanlı sürüm = baseline).
+- **Soğuk başlangıç:** Kullanıcıların çoğunun geçmişi henüz boş olduğundan geçmişe dayalı kurallar sınırlı çalışır; `yeni_cihaz` kuralı `DeviceInfo`'nun ~%80 eksik olması nedeniyle hiç tetiklenmedi.
+
+#### 8.5 Karşılaşılan sorunlar
+- `Ignoring non-Spark config property: es.nodes` → Spark, `spark.` ile başlamayan ayarları yok sayar; Elasticsearch ayarları `spark.es.*` önekiyle verildi.
+
+#### 8.6 Kısıtlar
+- **State driver belleğinde:** Spark yeniden başlatılırsa kullanıcı geçmişleri sıfırlanır (checkpoint yalnızca Kafka offset'lerini saklar). Üretim ortamında `applyInPandasWithState` gibi Spark'ın kendi state yönetimi veya Cassandra'dan profil okuma kullanılmalıdır.
+- **Tek driver:** Tüm özellik hesabı driver'da yapılır; çok yüksek hacimde ölçeklenmez.
 
 ## Ekip
 

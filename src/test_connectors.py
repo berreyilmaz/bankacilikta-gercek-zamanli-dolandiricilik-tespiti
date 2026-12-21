@@ -12,9 +12,9 @@ spark = (SparkSession.builder
          .config("spark.jars.packages", PACKAGES)
          .config("spark.cassandra.connection.host", "localhost")
          .config("spark.cassandra.connection.port", "9042")
-         .config("es.nodes", "localhost")
-         .config("es.port", "9200")
-         .config("es.nodes.wan.only", "true")
+         .config("spark.es.nodes", "localhost")
+         .config("spark.es.port", "9200")
+         .config("spark.es.nodes.wan.only", "true")
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
 
