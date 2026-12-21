@@ -1441,6 +1441,71 @@ Bu nedenle alarm kararı, Aşama 5'te **doğrulama verisinde maksimum F1 ile se�
 #### 9.5 Karşılaşılan sorun
 - `ModuleNotFoundError: No module named 'distutils'` → Python 3.12+ sürümlerinde `distutils` kaldırıldı; `pyspark.ml` hâlâ kullandığı için `setuptools` paketi kuruldu ve `requirements.txt`'ye eklendi.
 
+### Aşama 10 — Alarm Tüketicisi
+
+**Amaç:** Streaming işinin `fraud-alerts` topic'ine yazdığı yüksek riskli işlemleri dinleyip güvenlik ekibine göstermek ve kaydetmek.
+
+**Dosya:** [`src/alert_consumer.py`](src/alert_consumer.py)
+
+#### 10.1 Çalışma şekli
+- `fraud-alerts` topic'ini Kafka consumer olarak dinler (`group.id = alert-consumer`).
+- Her alarmı **konsola** okunaklı bir satır olarak yazar:
+  ```
+  [ALARM #37] islem=3489068 | kullanici=card:12695|addr:325 | tutar=150.00 | model=0.846 | risk=67.7 | kurallar: - | etiket: GERCEK FRAUD
+  ```
+- Her alarmı **`logs/alerts.log`** dosyasına JSON satırı olarak kaydeder (alındığı zaman `received_at` eklenir). Log klasörü `.gitignore`'dadır.
+- `Ctrl+C` ile durdurulduğunda toplam alarm ve gerçek fraud sayısını raporlar.
+
+| Parametre | Açıklama |
+|---|---|
+| (varsayılan) | Yalnızca yeni gelen alarmları okur |
+| `--from-beginning` | Topic'teki tüm alarmları baştan okur (yeni consumer grubu ile) |
+
+#### 10.2 Consumer grubu
+Kafka, her consumer grubunun hangi mesaja kadar okuduğunu (offset) `__consumer_offsets` topic'inde saklar. Tüketici yeniden başlatıldığında kaldığı yerden devam eder; aynı alarm iki kez gösterilmez.
+
+#### 10.3 Test
+Topic'teki 62 alarmın tamamı okundu (5'i kural tabanlı sürümden, 57'si model sürümünden).
+
+**Gözlemler:**
+- Alarmların büyük kısmı `txn:...` anahtarlı, yani **adres bilgisi (`addr1`) eksik** işlemler; model eksik adres bilgisini risk göstergesi olarak öğrenmiştir.
+- Alarm #37–#40: dört farklı kart, aynı adres (325), aynı tutar (150,00), art arda işlem numaraları — dördü de gerçek fraud. **Kart deneme (card testing)** saldırısına benzeyen bu örüntü model tarafından yakalanmıştır.
+
+#### 10.4 Opsiyonel geliştirmeler (yapılmadı)
+- E-posta / Telegram bildirimi
+- .NET arayüzünde alarmların gösterilmesi
+
+
+### Aşama 11 — Kibana Dashboard
+
+**Amaç:** Elasticsearch'e yazılan skorlanmış işlemleri canlı izlemek için bir dashboard hazırlamak.
+
+**Dosya:** [`infra/kibana/dashboard.ndjson`](infra/kibana/dashboard.ndjson) · **Adres:** http://localhost:5601 → Dashboards → *Dolandiricilik Izleme*
+
+#### 11.1 Data view
+- `transactions-*` index'leri için **Islemler** data view'ı oluşturuldu; zaman alanı `scored_at`.
+- Tüm grafikler bu data view üzerine kuruludur.
+
+#### 11.2 Paneller
+
+| Panel | Tip | Ne gösterir? |
+|---|---|---|
+| **Dakika başına işlem sayısı** | Bar (zaman ekseni, 1 dk) | Sisteme gelen işlem hacmi (50 işlem/sn → ~3000/dk) |
+| **Risk skoru dağılımı** | Histogram | İşlemlerin çoğu düşük riskli (10–35); 62–63 civarındaki tepe, adres bilgisi eksik (`txn:...`) işlemlere model tarafından verilen ~0,78 skoru yansıtır |
+| **Son yüksek riskli işlemler** | Tablo (`is_alert : true`) | En yeni alarm en üstte; tutar, model skoru, risk skoru, tetiklenen kurallar ve gerçek etiket |
+| **Fraud oranı (zaman serisi)** | Çizgi (10 sn) | **Alarm oranı** `count(is_alert:true) / count() × 100` ve **gerçek fraud oranı** `count(is_fraud:1) / count() × 100` |
+
+#### 11.3 Test (6000 işlem, 50 işlem/sn, ~2 dk)
+- Toplam 6000 işlem, 414 alarm.
+- Alarm oranı %6–11, gerçek fraud oranı %1–6 aralığında dalgalandı. Alarm oranının gerçek orandan yüksek olması, sistemin yanlış alarm da ürettiğini (precision < %100) gösterir.
+
+#### 11.4 Dashboard'u başka bilgisayara kurma
+```bash
+curl -s -X POST "localhost:5601/api/saved_objects/_import?overwrite=true" \
+  -H "kbn-xsrf: true" --form file=@infra/kibana/dashboard.ndjson
+```
+Çıktıda `"success":true` görünmelidir.
+
 ## Ekip
 
 | Üye | Sorumluluk |
