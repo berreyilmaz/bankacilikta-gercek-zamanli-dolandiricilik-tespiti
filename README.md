@@ -1186,6 +1186,74 @@ performans testleri gerekmektedir.
 - [Nihai Model Sonuçları](docs/model_evaluation_results.json)
 - [Alarm Eşiği Bilgileri](docs/threshold_selection.json)
 
+### Aşama 6 — Kafka Producer (İşlem Simülatörü)
+
+**Amaç:** IEEE-CIS test dönemindeki işlemleri gerçek zamanlı bir işlem akışı gibi Kafka'ya göndermek.
+
+**Dosya:** [`src/producer.py`](src/producer.py)
+
+#### 6.1 Gönderilen veri
+- Yalnızca **test dönemi** (`TransactionDT > 13145590`) gönderilir: **88.720 işlem**, fraud oranı %3,49, 22.591 farklı kullanıcı.
+- **Neden test dönemi?** Model bu işlemleri eğitimde hiç görmedi; canlı demodaki sonuçlar dürüst olur.
+- İşlemler `TransactionDT`'ye göre sıralanır (gerçek zaman sırası korunur).
+- `DeviceInfo` için işlem ve kimlik tabloları `TransactionID` üzerinden LEFT JOIN ile birleştirilir.
+
+#### 6.2 Mesaj formatı
+
+```json
+{
+  "TransactionID": 3488820,
+  "TransactionDT": 13145618,
+  "TransactionAmt": 35.95,
+  "ProductCD": "W",
+  "card1": 13530,
+  "addr1": 143,
+  "P_emaildomain": "gmail.com",
+  "DeviceInfo": null,
+  "user_id": "card:13530|addr:143",
+  "isFraud": 0,
+  "produced_at": 1797854079799
+}
+```
+
+| Alan | Kullanım |
+|---|---|
+| `TransactionAmt`, `P_emaildomain`, `DeviceInfo` | Streaming özellik hesabı (`feature_state.py`) |
+| `TransactionDT` | Zaman ve sıklık özellikleri |
+| `ProductCD` | Model girdisi |
+| `user_id` | Kullanıcı anahtarı (`features.py → add_user_key` ile aynı mantık) ve **Kafka mesaj key'i** |
+| `isFraud` | Gerçek etiket — **skorlamada kullanılmaz**, yalnızca canlı değerlendirme ve dashboard için |
+| `produced_at` | Gönderim zamanı (ms) — uçtan uca gecikme ölçümü için |
+
+#### 6.3 Mesaj key'i ve partition'lar
+- Key = `user_id` → Kafka key'i hash'leyerek partition seçer; **aynı kullanıcının tüm işlemleri aynı partition'a** gider.
+- Kafka sıralamayı **yalnızca partition içinde** garanti eder. Özellik state'i kullanıcı bazlı tutulduğu için bu yeterlidir: her kullanıcının işlemleri kendi partition'ında doğru sırada işlenir.
+
+#### 6.4 Teknik detaylar
+- **Hız kontrolü (`--rate`):** Her işlemin gönderim anı önceden hesaplanır (`başlangıç + i / rate`); bu yöntem sabit `sleep` yerine daha kararlı bir hız sağlar.
+- **`acks=all`:** Mesaj, Kafka diske yazdığını onaylamadan başarılı sayılmaz.
+- **Delivery callback:** Her mesajın teslim durumu sayılır; sonunda başarılı/hatalı raporu verilir.
+- **`Ctrl+C`:** Gönderim güvenli şekilde durdurulur, kuyruktaki mesajlar `flush` ile gönderilir.
+
+| Parametre | Varsayılan | Açıklama |
+|---|---|---|
+| `--rate` | 50 | Saniyedeki işlem sayısı |
+| `--limit` | 0 (hepsi) | Gönderilecek işlem sayısı |
+| `--dry-run` | – | Göndermeden veri ve örnek mesaj kontrolü |
+| `--start-dt` | 13145590 | Test döneminin başlangıcı |
+
+#### 6.5 Doğrulama
+
+| Test | Sonuç |
+|---|---|
+| `--dry-run` işlem sayısı | 88.720 (Aşama 4 test seti ile aynı) |
+| 20 işlem, `--rate 5` | 20 başarılı, 0 hatalı, 4,0 sn |
+| `kafka-console-consumer` | 20 mesaj okundu, key'ler ve JSON doğru |
+| Partition dağılımı (20 mesaj) | P0: 7, P1: 10, P2: 3 |
+
+**Karşılaşılan sorun:** Docker Desktop kapalıyken `failed to connect to the docker API` hatası alındı → Docker Desktop açılıp `docker compose up -d` ile servisler yeniden başlatıldı. Ayrıca 1. aşamadaki test mesajı topic'ten temizlemek için `transactions` silinip yeniden oluşturuldu.
+
+
 ## Ekip
 
 | Üye | Sorumluluk |
