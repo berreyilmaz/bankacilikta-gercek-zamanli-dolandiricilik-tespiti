@@ -68,6 +68,20 @@ Dolandırıcılık işlemleri tüm işlemlerin çok küçük bir kısmını olu�
 > **Polyglot persistence:** Cassandra ve Elasticsearch farklı sorgu tiplerinde güçlü olduğu için birlikte kullanılır. Cassandra anahtar bazlı hızlı okuma/yazma, Elasticsearch arama ve analiz içindir.
 
 **Bir işlemin yolculuğu:** Simülatör → **Kafka** (`transactions`) → **Spark** (özellik + model + kural → risk skoru) → **Cassandra** + **Elasticsearch** → **Kibana**. Risk ≥ 70 ise Spark ayrıca **Kafka** (`fraud-alerts`) topic'ine alarm yazar.
+## Model İyileştirme
+
+GBT v1 modeline 45 ham işlem özelliği eklenmiş (v2) ve hiperparametreler optimize edilmiştir (v3).
+Test kümesindeki sonuçlar:
+
+| Model | PR-AUC | Precision | Recall | Yanlış alarm (adet) |
+|---|---|---|---|---|
+| GBT v1 | 0,117 | 0,132 | 0,426 | 8648 |
+| GBT v2 | 0,431 | 0,530 | 0,408 | 1121 |
+| GBT v3 (eşik 0,851) | 0,475 | 0,550 | 0,430 | 1088 |
+
+> Streaming sistemi şu anda GBT v1 kullanmaktadır; v3 entegrasyonu henüz tamamlanmamıştır.
+
+Deneyler, sınırlılıklar ve entegrasyon adımları: [docs/model_improvement.md](docs/model_improvement.md)
 
 ## Veri Setleri
 
@@ -1510,5 +1524,5 @@ curl -s -X POST "localhost:5601/api/saved_objects/_import?overwrite=true" \
 
 | Üye | Sorumluluk |
 |---|---|
-|Berre Yılmaz | Veri analizi, özellik mühendisliği, model eğitimi |
-|Eda Hazar| Altyapı, Kafka, streaming, depolama, dashboard |
+| Berre Yılmaz | Veri seti, altyapı, Kafka, streaming, depolama, alarm tüketicisi, dashboard |
+| Eda Hazar | Keşifsel veri analizi, özellik mühendisliği, model eğitimi, değerlendirme ve iyileştirme |
