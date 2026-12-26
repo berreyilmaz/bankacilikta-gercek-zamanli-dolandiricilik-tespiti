@@ -79,7 +79,7 @@ Test kümesindeki sonuçlar:
 | GBT v2 | 0,431 | 0,530 | 0,408 | 1121 |
 | GBT v3 (eşik 0,851) | 0,475 | 0,550 | 0,430 | 1088 |
 
-> Streaming sistemi şu anda GBT v1 kullanmaktadır; v3 entegrasyonu henüz tamamlanmamıştır.
+> Varsayılan sürüm GBT v1’dir. GBT v3 için hem producer hem de streaming komutuna `--version v3` ekleyin. [Kurulum ve doğrulama](docs/streaming_v3.md)
 
 Deneyler, sınırlılıklar ve entegrasyon adımları: [docs/model_improvement.md](docs/model_improvement.md)
 
@@ -195,33 +195,33 @@ docker compose -f infra/docker-compose.yml down -v  # konteynerleri ve verileri 
 
 ## Çalıştırma
 
+[GBT v3 çalıştırma rehberi](docs/streaming_v3.md) veri hazırlığını, Kafka önizlemesini ve tam akışı açıklar.
+Eğitilmiş `models/gbt_v3/` klasörünü ayrıca edinin veya model geliştirme notebook’u ile oluşturun.
+V3, `transactions-v3` konusunu kullanır. Her denemede yeni bir checkpoint seçin.
+
+V1 için modeli ve servisleri hazırladıktan sonra aşağıdaki komutları ayrı terminallerde sırayla çalıştırın.
+Producer’ı başlatmadan önce Spark ve alarm tüketicisinin hazır olmasını bekleyin.
+
 ```bash
-# 1. Modeli eğit
-python src/train_model.py
-
-# 2. Streaming işini başlat
 python src/streaming_job.py
-
-# 3. İşlem akışını başlat (saniyede 50 işlem)
-python src/producer.py --rate 50
-
-# 4. Alarm tüketicisini başlat
 python src/alert_consumer.py
+python src/producer.py --rate 50
 ```
 
-Kibana dashboard: http://localhost:5601
+Kibana arayüzü [localhost:5601](http://localhost:5601) adresindedir.
 
 ## Risk Skoru
 
-```
-risk_skoru = 0.8 × model_olasılığı + 0.2 × kural_skoru   (0–100)
-```
+Hibrit risk skoru = `round(80 × fraud_score + 0.2 × rule_score, 2)`.
+Model skoru 0–1, kural skoru 0–100 aralığındadır.
+Model skoru sürüme ait eşiğe ulaştığında veya hibrit skor en az 70 olduğunda sistem alarm üretir.
+V3 operasyonel eşiği `0.8509116312741564` değerindedir.
 
-| Seviye | Skor | İşlem |
-|---|---|---|
-| Düşük | < 40 | Kaydedilir |
-| Orta | 40–70 | Kaydedilir, izlenir |
-| Yüksek | ≥ 70 | `fraud-alerts` topic'ine alarm gönderilir |
+| Seviye | Koşul |
+|---|---|
+| Yüksek | Alarm koşullarından en az biri sağlanır |
+| Orta | Alarm yok ve hibrit skor 40 ile 70 arasındadır (40 dahil) |
+| Düşük | Alarm yok ve hibrit skor 40’ın altındadır |
 
 ## Geliştirme Adımları
 
@@ -1519,6 +1519,23 @@ curl -s -X POST "localhost:5601/api/saved_objects/_import?overwrite=true" \
   -H "kbn-xsrf: true" --form file=@infra/kibana/dashboard.ndjson
 ```
 Çıktıda `"success":true` görünmelidir.
+
+### Aşama 12 — GBT v3 ile uçtan uca doğrulama
+
+V3, 49 sayısal ve 12 kategorik özellik kullanır. İlk 1.000 test işleminde 15 davranışsal özellik ve model skorları toplu hesaplamayla eşleşti.
+
+26 Aralık 2026 tarihli simülasyonda producer saniyede 5 işlem gönderdi. Cassandra ve Elasticsearch 100 işlem ve 5 alarm kaydetti. Kafka alarm tüketicisi 5 alarm aldı.
+
+| Hibrit karar | Gerçek dolandırıcılık | Normal işlem |
+|---|---:|---:|
+| Alarm | 3 | 2 |
+| Alarm yok | 2 | 93 |
+
+Bu örneklemde precision, recall ve F1 %60, doğruluk %96 olarak ölçüldü. Gönderimden skorlamaya ortalama gecikme 4.706,79 ms idi.
+Bu ölçüm depolama ve ekran yenileme süresini kapsamaz. Yük altında performans ayrıca ölçülmelidir.
+88.720 işlemde değerlendirilen modelin sonuçları [model raporunda](docs/model_improvement.md) yer alır.
+
+[17 panelli Kibana dashboard’u](infra/kibana/dashboard_v3.ndjson) ve [çalıştırma rehberi](docs/streaming_v3.md).
 
 ## Ekip
 

@@ -202,3 +202,20 @@ class UserFeatureState:
             )
 
         return results
+
+    def stream_features(self, txn):
+        """Son saniyeyi sonraki zaman damgasına kadar beklet, skoru hemen üret."""
+        dt = txn["TransactionDT"]
+        pending = getattr(self, "_pending", None)
+        if pending is None:
+            self._pending = pending = []
+        if pending and dt < pending[0][0]:
+            raise ValueError("Kullanıcı işlemleri zaman sırasına uymuyor")
+        if pending and dt > pending[0][0]:
+            for previous in pending:
+                self._update_history(*previous)
+            pending.clear()
+        current = (dt, txn["TransactionAmt"], txn["P_emaildomain"], txn["DeviceInfo"])
+        result = self.calculate_features(*current)
+        pending.append(current)
+        return result
