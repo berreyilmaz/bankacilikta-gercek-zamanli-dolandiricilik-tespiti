@@ -1,0 +1,74 @@
+{
+  "model_version": "v3",
+  "dataset": "validation",
+  "decision_rule": "fraud_score >= threshold",
+  "selected": {
+    "threshold": 0.8509116312741564,
+    "criterion": "Precision >= 0.60",
+    "validation": {
+      "PR_AUC": 0.4873101577354127,
+      "ROC_AUC": 0.8942546894316444,
+      "Threshold": 0.8509116312741564,
+      "Accuracy": 0.9705968534463327,
+      "Precision": 0.6001868285847735,
+      "Recall": 0.4229756418696511,
+      "F1": 0.4962347943618459,
+      "TN": 84838,
+      "FP": 856,
+      "FN": 1753,
+      "TP": 1285,
+      "Alarm_Sayisi": 2141,
+      "Alarm_Orani": 0.024128837398007485
+    },
+    "test": {
+      "PR_AUC": 0.4752710066656295,
+      "ROC_AUC": 0.8841678638727402,
+      "Threshold": 0.8509116312741564,
+      "Accuracy": 0.9678426510369702,
+      "Precision": 0.5500413564929694,
+      "Recall": 0.4297253634894992,
+      "F1": 0.48249591873752945,
+      "TN": 84537,
+      "FP": 1088,
+      "FN": 1765,
+      "TP": 1330,
+      "Alarm_Sayisi": 2418,
+      "Alarm_Orani": 0.02725428313796213
+    }
+  },
+  "alternative": {
+    "threshold": 0.8162831252170383,
+    "criterion": "maximum F1",
+    "validation": {
+      "PR_AUC": 0.4873101577354127,
+      "ROC_AUC": 0.8942546894316444,
+      "Threshold": 0.8162831252170383,
+      "Accuracy": 0.9679146193030699,
+      "Precision": 0.5361879499810535,
+      "Recall": 0.46576695194206713,
+      "F1": 0.49850273031530734,
+      "TN": 84470,
+      "FP": 1224,
+      "FN": 1623,
+      "TP": 1415,
+      "Alarm_Sayisi": 2639,
+      "Alarm_Orani": 0.029741243294414643
+    },
+    "test": {
+      "PR_AUC": 0.4752710066656295,
+      "ROC_AUC": 0.8841678638727402,
+      "Threshold": 0.8162831252170383,
+      "Accuracy": 0.9636496844003607,
+      "Precision": 0.4781292059219381,
+      "Recall": 0.4591276252019386,
+      "F1": 0.46843580023075654,
+      "TN": 84074,
+      "FP": 1551,
+      "FN": 1674,
+      "TP": 1421,
+      "Alarm_Sayisi": 2972,
+      "Alarm_Orani": 0.033498647430117226
+    }
+  },
+  "calibrated_probability": false
+}
