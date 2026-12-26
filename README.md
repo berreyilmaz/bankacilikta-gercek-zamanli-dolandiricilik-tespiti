@@ -1522,20 +1522,115 @@ curl -s -X POST "localhost:5601/api/saved_objects/_import?overwrite=true" \
 
 ### Aşama 12 — GBT v3 ile uçtan uca doğrulama
 
-V3, 49 sayısal ve 12 kategorik özellik kullanır. İlk 1.000 test işleminde 15 davranışsal özellik ve model skorları toplu hesaplamayla eşleşti.
+**Amaç** — GBT v3 modelini gerçek zamanlı işlem akışına eklemek ve aynı işlemlerin Kafka, Spark, Cassandra, Elasticsearch ve Kibana'daki sonuçlarını karşılaştırmak.
 
-26 Aralık 2026 tarihli simülasyonda producer saniyede 5 işlem gönderdi. Cassandra ve Elasticsearch 100 işlem ve 5 alarm kaydetti. Kafka alarm tüketicisi 5 alarm aldı.
+**Dosyalar** — [Producer](src/producer.py) · [Mesaj şeması](src/stream_contract.py) · [Davranışsal özellikler](src/feature_state.py) · [Streaming işi](src/streaming_job.py) · [Çalıştırma rehberi](docs/streaming_v3.md)
+
+#### 12.1 Modelin işlem akışına eklenmesi
+
+- GBT v1 varsayılan sürüm olarak korundu. GBT v3 için hem producer hem de streaming işi `--version v3` ile çalıştırıldı. İşlemler `transactions-v3` Kafka konusuna gönderildi.
+- GBT v3, 49 sayısal ve 12 kategorik özellik kullanır. [Doğrulama betiği](src/check_stream_v3.py) ile ilk 1.000 test işleminde 15 davranışsal özelliğin ve model skorlarının toplu hesaplamayla eşleştiği doğrulandı.
+- Model skoru `0.8509116312741564` eşiğine ulaştığında veya hibrit risk skoru en az 70 olduğunda sistem alarm üretir. Örneğin `3488883` numaralı işlemde risk skoru 68,36 iken model skoru 0,854481 olduğu için alarm üretildi.
+
+#### 12.2 Uçtan uca test
+
+26 Aralık 2026'da Spark ve alarm tüketicisi başlatıldıktan sonra 90 farklı kullanıcıya ait 100 işlem, saniyede 5 işlem hızında gönderildi.
+
+```bash
+python src/producer.py --version v3 --limit 100 --rate 5
+```
+
+| Kontrol noktası | Gözlenen sonuç |
+|---|---|
+| Kafka producer | 20 saniyede 100 başarılı gönderim, 0 hata |
+| Cassandra | `transactions_by_user` tablosunda 100 işlem, `fraud_alerts_by_day` tablosunda 5 alarm |
+| Elasticsearch | `transactions-*` içinde 100 belge, `is_alert: true` filtresiyle 5 belge |
+| Kafka alarm tüketicisi | `fraud-alerts` üzerinden 5 alarm |
+| Kibana | 100 işlem, 5 alarm ve 5 gerçek dolandırıcılık |
+
+#### 12.3 Alarm kararlarının değerlendirilmesi
 
 | Hibrit karar | Gerçek dolandırıcılık | Normal işlem |
 |---|---:|---:|
 | Alarm | 3 | 2 |
 | Alarm yok | 2 | 93 |
 
-Bu örneklemde precision, recall ve F1 %60, doğruluk %96 olarak ölçüldü. Gönderimden skorlamaya ortalama gecikme 4.706,79 ms idi.
-Bu ölçüm depolama ve ekran yenileme süresini kapsamaz. Yük altında performans ayrıca ölçülmelidir.
-88.720 işlemde değerlendirilen modelin sonuçları [model raporunda](docs/model_improvement.md) yer alır.
+Sistem 5 dolandırıcılığın 3'ünü yakaladı ve 2 normal işlem için yanlış alarm verdi. Bu örneklemde precision, recall ve F1 %60, doğruluk %96 oldu. Gönderimden skorlamaya ortalama gecikme 4.706,79 ms ölçüldü. Depolama ve ekran yenileme süresi bu değere dahil edilmedi.
 
-[17 panelli Kibana dashboard’u](infra/kibana/dashboard_v3.ndjson) ve [çalıştırma rehberi](docs/streaming_v3.md).
+88.720 işlem üzerindeki model değerlendirmesi [model iyileştirme raporunda](docs/model_improvement.md) yer alır.
+
+#### 12.4 Kibana dashboard'unun genişletilmesi
+
+[Gerçek Zamanlı Dolandırıcılık Tespiti — GBT v3](infra/kibana/dashboard_v3.ndjson) dashboard'u 11 bilgi kartı ve 6 görselleştirmeyle dışa aktarıldı.
+
+| Paneller | Gösterilen bilgiler |
+|---|---|
+| 6 işlem ve alarm kartı | Toplam işlem, toplam alarm, doğru alarm, yanlış alarm, kaçırılan ve gerçek dolandırıcılık sayıları |
+| 5 performans kartı | Precision, recall, F1, doğruluk ve ortalama gecikme |
+| 3 dağılım grafiği | Risk seviyesi, gerçek etikete göre model skoru ve hibrit risk skoru |
+| 2 zaman grafiği ve 1 tablo | İşlem sayısı, alarm ve gerçek dolandırıcılık oranları, son yüksek riskli işlemler |
+
+Test verilerini yeniden görüntülemek için Kibana'da 26 Aralık 2026 günü Türkiye saatiyle 20.10–20.12 aralığı seçilir. Bu örnekte 85 işlem düşük, 10 işlem orta ve 5 işlem yüksek riskli olarak sınıflandırıldı.
+
+### Aşama 13 — GBT v3 skorlama performansı
+
+**Amaç** — Gönderim hızı ve Spark tetikleme aralığı değiştiğinde skorlama gecikmesini, etkin işlem hızını, kaynak kullanımını ve alarm kararlarının tutarlılığını ölçmek.
+
+**Dosyalar** — [Deney betiği](src/benchmark_v3.py) · [Birim testleri](tests/test_benchmark_v3.py) · [Performans raporu](docs/performance/README.md) · [Ölçümler (CSV)](docs/performance/comparison.csv)
+
+#### 13.1 Deney düzeni
+
+Kafka ve Spark Structured Streaming `local[2]` ile iki deney grubu çalıştırıldı. Her çalıştırmada ilk 100 ısınma işlemi ölçüm dışında tutuldu. Her hız için ayrı Kafka konusu ve checkpoint kullanıldı.
+
+| Koşu başına işlem | Hedef hızlar (işlem/sn) | Tetikleme aralıkları | Koşu sayısı |
+|---:|---|---|---:|
+| 1.000 | 5, 10, 25, 50, 100 | 5 sn ve 2 sn | 10 |
+| 5.000 | 50, 100 | 5 sn ve 2 sn | 4 |
+
+Aynı işlemler farklı ayarlarda tekrar kullanılarak **14 koşuda 30.000 skorlama** yapıldı. Ölçüm mesajın oluşturulmasıyla başladı ve skorlamayla sona erdi. Cassandra, Elasticsearch, alarm yayını ve Kibana bu deneylerin kapsamı dışında tutuldu.
+
+#### 13.2 Deneyleri çalıştırma
+
+[GBT v3 kurulumunu](docs/streaming_v3.md) tamamladıktan sonra Kafka açıkken proje kökünde çalıştırın.
+
+```bash
+for t in 5 2; do
+  python src/benchmark_v3.py --limit 1000 --rates 5 10 25 50 100 --trigger "$t" || break
+  python src/benchmark_v3.py --limit 5000 --rates 50 100 --trigger "$t" || break
+done
+```
+
+Her çalıştırma `docs/performance/` altında ayrı bir klasöre `results.csv`, `report.md` ve `performance.png` yazar.
+
+#### 13.3 Gecikme ve kaynak kullanımı
+
+1.000 işlemlik koşularda beş hızın ortalama gecikmesi 3,761 sn'den 2,056 sn'ye düştü. Daha uzun koşularda elde edilen sonuçlar aşağıdaki tabloda yer alır.
+
+| Hedef (işlem/sn) | Tetikleme | Etkin hız (işlem/sn) | Ortalama (ms) | P95 (ms) | Ortalama CPU |
+|---:|---:|---:|---:|---:|---:|
+| 50 | 5 sn | 49,09 | 3.445,01 | 5.697,05 | %24,4 |
+| 50 | 2 sn | 49,15 | 1.851,74 | 2.758,05 | %48,5 |
+| 100 | 5 sn | 96,49 | 3.447,14 | 5.696,05 | %26,0 |
+| 100 | 2 sn | 96,06 | 1.836,58 | 2.748,05 | %40,9 |
+
+![5.000 işlemlik koşularda ortalama gecikme, P95 ve CPU kullanımı](docs/performance/comparison.png)
+
+- **Gecikme** — 5.000 işlemlik koşularda tetikleme aralığı 5 saniyeden 2 saniyeye indirildiğinde iki hızın ortalama gecikmesi 3,446 sn'den 1,844 sn'ye düştü (**%46,49 azalma**).
+- **P95** — 100 işlem/sn hedefinde 2 saniyelik tetiklemeyle işlemlerin %95'i yaklaşık 2,75 saniye içinde skorlandı.
+- **Etkin hız** — İlk gönderimden son skora kadar geçen süre kullanıldı. 100 işlem/sn hedefinde iki ayar arasındaki fark 0,43 işlem/sn oldu.
+- **Kaynak kullanımı** — Daha sık tetikleme iki hızda da CPU kullanımını artırdı. CPU ve bellek ölçümleri Python ve Spark JVM süreçlerini kapsadı. Kafka bu ölçümlere dahil edilmedi.
+
+#### 13.4 Veri bütünlüğü ve alarm kararları
+
+Tüm koşularda Kafka onay sayısı beklenen kayıt sayısıyla eşleşti. Spark tekilleştirmesinden sonra eksik veya mükerrer kayıt görülmedi. Her çalıştırmada hız değiştiğinde ilk hızdaki alarm kararları korundu. İki tetikleme ayarı arasında toplu karar sayıları karşılaştırıldı.
+
+5.000 işlemlik örneklemde 143 dolandırıcılığın 54'ü yakalandı, 89'u kaçırıldı. Sistem 43 yanlış alarm üretti. Doğruluk %97,36 iken recall %37,76 oldu. Bu nedenle dolandırıcılık tespitini değerlendirirken kaçırılan işlem sayısı da dikkate alınmalıdır.
+
+#### 13.5 Zamanlama uyarıları ve sınırlılıklar
+
+2 saniyelik tetiklemede Spark iki kez zamanlama uyarısı verdi. Bir grup 2.095 ms, diğeri 2.137 ms sürdü. Spark tüm grubun süresini ölçerken `slow_batches` yalnızca skorlama fonksiyonunu izlediği için bu sayaç sıfır kaldı.
+
+Gecikmenin öncelikli olduğu yerel denemelerde 2 saniyelik tetikleme tercih edilebilir. Her ayar bir kez denendi. Sürekli işlem kapasitesini belirlemek için daha uzun ve tekrarlı testler gerekir.
 
 ## Ekip
 

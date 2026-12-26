@@ -230,11 +230,10 @@ def build_record(txn, f, fraud_score, scored_at):
     }
 
 
-def process_batch(batch_df, batch_id):
-    t0 = time.time()
+def score_batch(batch_df):
     rows = [r.asDict() for r in batch_df.collect()]
     if not rows:
-        return
+        return []
 
     for txn in rows:
         validate_message(txn)
@@ -244,8 +243,15 @@ def process_batch(batch_df, batch_id):
     # 3) Model skoru + kural skoru -> hibrit risk skoru
     scores = model_scores(spark, computed)
     scored_at = datetime.now(timezone.utc)
-    records = [build_record(t, f, scores[t["TransactionID"]], scored_at) for t, f in computed]
+    return [build_record(t, f, scores[t["TransactionID"]], scored_at) for t, f in computed]
 
+
+def process_batch(batch_df, batch_id):
+    t0 = time.time()
+    records = score_batch(batch_df)
+    if not records:
+        return
+    spark = batch_df.sparkSession
     if PREVIEW:
         model_hits = sum(r["fraud_score"] >= MODEL_THRESHOLD for r in records)
         hits = sum(r["is_alert"] for r in records)
@@ -296,6 +302,20 @@ def process_batch(batch_df, batch_id):
           f"TOPLAM islem={TOTALS['islem']} alarm={TOTALS['alarm']} atlanan={TOTALS['atlanan']}")
 
 
+def transaction_stream(spark, topic, version, offsets):
+    raw = (spark.readStream.format("kafka")
+           .option("kafka.bootstrap.servers", KAFKA)
+           .option("subscribe", topic)
+           .option("startingOffsets", offsets)
+           .option("maxOffsetsPerTrigger", 5000)
+           .option("failOnDataLoss", "true" if version == "v3" else "false")
+           .load())
+
+    return (parse_messages(raw, version)
+               .withColumn("event_time", F.expr("timestamp_millis(produced_at)"))
+               .withWatermark("event_time", "1 minute")
+               .dropDuplicatesWithinWatermark(["TransactionID"]))
+
 def main():
     ap = argparse.ArgumentParser(description="Fraud streaming skorlama isi (model + kural)")
     ap.add_argument("--version", choices=["v1", "v3"], default="v1")
@@ -337,18 +357,7 @@ def main():
 
     load_model(args.model, args.metadata, args.version)
 
-    raw = (spark.readStream.format("kafka")
-           .option("kafka.bootstrap.servers", KAFKA)
-           .option("subscribe", args.topic)
-           .option("startingOffsets", args.starting_offsets)
-           .option("maxOffsetsPerTrigger", 5000)
-           .option("failOnDataLoss", "true" if v3 else "false")
-           .load())
-
-    txns = (parse_messages(raw, args.version)
-               .withColumn("event_time", F.expr("timestamp_millis(produced_at)"))
-               .withWatermark("event_time", "1 minute")
-               .dropDuplicatesWithinWatermark(["TransactionID"]))
+    txns = transaction_stream(spark, args.topic, args.version, args.starting_offsets)
 
     query = (txns.writeStream
                  .foreachBatch(process_batch)
