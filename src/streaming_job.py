@@ -101,7 +101,7 @@ USER_STATES = {}  # user_id -> UserFeatureState (driver bellegi)
 TOTALS = {"islem": 0, "alarm": 0, "atlanan": 0}
 
 
-def parse_messages(raw, version):
+def parse_messages(raw, version, broker_time=False):
     extra = ([T.StructField(c, T.DoubleType()) for c in NUM]
              + [T.StructField(c, T.StringType()) for c in CAT]) if version == "v3" else []
     schema = T.StructType(MESSAGE_SCHEMA.fields + extra)
@@ -109,8 +109,17 @@ def parse_messages(raw, version):
     # from_json tek başına eksik anahtar ile açık JSON null değerini ayıramaz.
     missing = F.array_except(F.array(*[F.lit(k) for k in schema.names]),
                              F.json_object_keys(value))
-    return raw.select(F.from_json(value, schema, {"mode": "FAILFAST"}).alias("t"),
-                      missing.alias("_missing")).select("t.*", "_missing")
+    # Yalnızca LogAppendTime ayarlı deney konularında başlangıç Kafka yazım anıdır.
+    extra_cols = []
+    if broker_time:
+        extra_cols = [F.when(F.col("timestampType") == 1, F.unix_millis("timestamp"))
+                      .alias("_append_ms")]
+    parsed = raw.select(F.from_json(value, schema, {"mode": "FAILFAST"}).alias("t"),
+                      missing.alias("_missing"), *extra_cols)
+    if broker_time:
+        return parsed.select("t.*", "_missing", "_append_ms").withColumn(
+            "produced_at", F.col("_append_ms")).drop("_append_ms")
+    return parsed.select("t.*", "_missing")
 
 
 def validate_message(txn):
@@ -246,6 +255,13 @@ def score_batch(batch_df):
     return [build_record(t, f, scores[t["TransactionID"]], scored_at) for t, f in computed]
 
 
+def write_elasticsearch(df, index):
+    (df.write.format("org.elasticsearch.spark.sql")
+       .option("es.resource", index)
+       .option("es.mapping.id", "transaction_id")
+       .mode("append").save())
+
+
 def process_batch(batch_df, batch_id):
     t0 = time.time()
     records = score_batch(batch_df)
@@ -283,11 +299,7 @@ def process_batch(batch_df, batch_id):
            .option("topic", "fraud-alerts").save())
 
     # 6) Elasticsearch: gunluk index, transaction_id ile (tekrar yazimda kopya olusmaz)
-    (df.write.format("org.elasticsearch.spark.sql")
-       .option("es.resource", f"transactions-{scored_at:%Y.%m.%d}")
-       .option("es.mapping.id", "transaction_id")
-       .mode("append").save())
-
+    write_elasticsearch(df, f"transactions-{records[0]['scored_at']:%Y.%m.%d}")
     df.unpersist()
 
     model_alerts = sum(r["fraud_score"] >= MODEL_THRESHOLD for r in records)
@@ -302,7 +314,7 @@ def process_batch(batch_df, batch_id):
           f"TOPLAM islem={TOTALS['islem']} alarm={TOTALS['alarm']} atlanan={TOTALS['atlanan']}")
 
 
-def transaction_stream(spark, topic, version, offsets):
+def transaction_stream(spark, topic, version, offsets, broker_time=False):
     raw = (spark.readStream.format("kafka")
            .option("kafka.bootstrap.servers", KAFKA)
            .option("subscribe", topic)
@@ -311,7 +323,7 @@ def transaction_stream(spark, topic, version, offsets):
            .option("failOnDataLoss", "true" if version == "v3" else "false")
            .load())
 
-    return (parse_messages(raw, version)
+    return (parse_messages(raw, version, broker_time)
                .withColumn("event_time", F.expr("timestamp_millis(produced_at)"))
                .withWatermark("event_time", "1 minute")
                .dropDuplicatesWithinWatermark(["TransactionID"]))

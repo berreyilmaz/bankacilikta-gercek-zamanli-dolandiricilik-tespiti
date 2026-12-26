@@ -1632,6 +1632,20 @@ Tüm koşularda Kafka onay sayısı beklenen kayıt sayısıyla eşleşti. Spark
 
 Gecikmenin öncelikli olduğu yerel denemelerde 2 saniyelik tetikleme tercih edilebilir. Her ayar bir kez denendi. Sürekli işlem kapasitesini belirlemek için daha uzun ve tekrarlı testler gerekir.
 
+#### 13.6 Kafka'dan Elasticsearch'e uçtan uca ölçüm (Issue #14)
+
+[Uçtan uca deney betiği](src/benchmark_e2e.py) ayrı Kafka konuları ve Elasticsearch indeksleriyle 10, 100 ve 500 işlem/sn hedeflerini dener. Java 17, Python ortamı, GBT v3 modeli ve IEEE-CIS kaynakları için [kurulum rehberine](docs/streaming_v3.md) bakın.
+
+```bash
+docker compose -f infra/docker-compose.yml up -d kafka elasticsearch
+# Kafka ve Elasticsearch hazır olduğunda
+python src/benchmark_e2e.py
+```
+
+Kafka broker yazımından Elasticsearch arama doğrulamasına kadar geçen süre, 13.3'teki skorlama ölçümünden ayrı raporlanır. Deney Cassandra ve alarm yayını adımlarını atlar. Betik ilk çalışmada `docs/performance.md` oluşturur. Dosya varsa yeni raporu ilgili checkpoint dizinine yazar. Terminaldeki Spark UI adresini açın. Structured Streaming sekmesinde tamamlanan her hızın Batch Duration grafiğini raporla karşılaştırıp kaydedin. Enter ile oturumu kapatın.
+
+27 Aralık 2026 tarihli üç koşuda Kafka'nın onayladığı 7.200 kaydın tamamı Elasticsearch'te doğrulandı. 500 işlem/sn hedefinde gönderim hızı 499,96 işlem/sn, etkin hız 382,53 işlem/sn ve ortalama gecikme 2,69 sn oldu. [Sonuç tablosu ve Spark UI grafikleri](docs/performance.md)
+
 ## Ekip
 
 | Üye | Sorumluluk |

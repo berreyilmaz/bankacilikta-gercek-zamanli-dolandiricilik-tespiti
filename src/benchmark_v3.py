@@ -51,7 +51,7 @@ def monitor(stop, samples, pids):
         stop.wait(1)
 
 
-def measure(spark, topic, checkpoint, rows, rate, trigger):
+def measure(spark, topic, checkpoint, rows, rate, trigger, sink=None):
     from confluent_kafka import Producer
     import producer
     import streaming_job as job
@@ -78,6 +78,8 @@ def measure(spark, topic, checkpoint, rows, rate, trigger):
         begin = time.monotonic()
         records = job.score_batch(df)
         if records:
+            if sink is not None:
+                sink.write(spark, batch_id, records)
             batches.append((time.monotonic(), time.monotonic()-begin))
             results.extend((r['transaction_id'], r['is_fraud'], r['is_alert'], r['latency_ms'])
                            for r in records)
@@ -85,10 +87,13 @@ def measure(spark, topic, checkpoint, rows, rate, trigger):
 
     sender = Producer({'bootstrap.servers': job.KAFKA, 'acks':'all', 'linger.ms':5})
     sender.list_topics(topic=topic, timeout=15)
-    stream = job.transaction_stream(spark, topic, 'v3', 'earliest')
+    stream = job.transaction_stream(spark, topic, 'v3', 'earliest', broker_time=sink is not None)
     query = (stream.writeStream.foreachBatch(score)
              .option('checkpointLocation', str(checkpoint))
-             .trigger(processingTime=f'{trigger} seconds').start())
+             .trigger(processingTime=f'{trigger} seconds'))
+    if sink is not None:
+        query = query.queryName(topic)
+    query = query.start()
     try:
         query.processAllAvailable()
         if gateway:
@@ -114,6 +119,8 @@ def measure(spark, topic, checkpoint, rows, rate, trigger):
                 raise RuntimeError('Spark erken durdu')
         stop.set()
         query.processAllAvailable()
+        if sink is not None:
+            sink.finish(query, expected)
     finally:
         stop.set()
         if watcher:
