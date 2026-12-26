@@ -7,16 +7,17 @@ Kullanim (proje klasorunde, venv acik):
     python src/streaming_job.py --model models/gbt_v1 --trigger 2
 """
 import argparse
-import json
 import time
 from datetime import datetime, timezone
-from itertools import groupby
+from pathlib import Path
+import math
 
 from pyspark.ml import PipelineModel
 from pyspark.ml.functions import vector_to_array
 from pyspark.sql import SparkSession, functions as F, types as T
 
 from feature_state import UserFeatureState
+from stream_contract import BASE, NUM, CAT, CUTOFF, compute, config, feature_row
 
 KAFKA = "localhost:9092"
 PACKAGES = ",".join([
@@ -54,7 +55,9 @@ MODEL_WEIGHT = 0.8
 RULE_WEIGHT = 0.2
 HIGH_THRESHOLD = 70    # >= 70 -> Yuksek (alarm)
 MEDIUM_THRESHOLD = 40  # 40-69 -> Orta
-MODEL_THRESHOLD = 0.7147783960651073  # Asama 5: validation max F1 esigi (gbt_v1)
+MODEL_THRESHOLD = None
+VERSION = None
+PREVIEW = False
 
 # ---------- Cikti semasi (Cassandra + Elasticsearch) ----------
 RECORD_SCHEMA = T.StructType([
@@ -98,19 +101,68 @@ USER_STATES = {}  # user_id -> UserFeatureState (driver bellegi)
 TOTALS = {"islem": 0, "alarm": 0, "atlanan": 0}
 
 
-def load_model(model_path, metadata_path):
-    """Modeli ve modelin bekledigi kolon listesini yukler."""
+def parse_messages(raw, version):
+    extra = ([T.StructField(c, T.DoubleType()) for c in NUM]
+             + [T.StructField(c, T.StringType()) for c in CAT]) if version == "v3" else []
+    schema = T.StructType(MESSAGE_SCHEMA.fields + extra)
+    value = F.col("value").cast("string")
+    # from_json tek başına eksik anahtar ile açık JSON null değerini ayıramaz.
+    missing = F.array_except(F.array(*[F.lit(k) for k in schema.names]),
+                             F.json_object_keys(value))
+    return raw.select(F.from_json(value, schema, {"mode": "FAILFAST"}).alias("t"),
+                      missing.alias("_missing")).select("t.*", "_missing")
+
+
+def validate_message(txn):
+    missing = txn.get("_missing")
+    if missing is None or missing:
+        raise ValueError(f"Kafka şeması eksik: {missing}")
+    for key in ("TransactionID", "TransactionDT", "TransactionAmt", "user_id", "produced_at"):
+        if txn[key] is None:
+            raise ValueError(f"Zorunlu alan boş: {key}")
+    if not math.isfinite(txn["TransactionAmt"]) or txn["TransactionAmt"] < 0:
+        raise ValueError("Geçersiz işlem tutarı")
+    if VERSION == "v3" and txn["TransactionDT"] <= CUTOFF:
+        raise ValueError("v3 simülasyonu yalnızca test dönemi içindir")
+
+
+def warm_history(data_dir):
+    from producer import clean, load_transactions, make_user_id
+    history = load_transactions(data_dir, CUTOFF, 0, history=True)
+    if len(history) != 501820:
+        raise ValueError(f"Beklenen geçmiş 501820, bulunan {len(history)}")
+    for row in history.itertuples(index=False):
+        uid = make_user_id(row.card1, row.addr1, row.TransactionID)
+        if uid.startswith("txn:"):
+            continue
+        if uid not in USER_STATES:
+            USER_STATES[uid] = UserFeatureState()
+        USER_STATES[uid]._update_history(int(row.TransactionDT), float(row.TransactionAmt),
+                                         clean(row.P_emaildomain), clean(row.DeviceInfo))
+    print(f"Geçmiş hazır: {len(USER_STATES)} kullanıcı", flush=True)
+
+
+def load_model(model_path=None, metadata_path=None, version="v1"):
     global MODEL, NUMERIC_FEATURES, CATEGORICAL_FEATURES, FEATURE_SCHEMA
-    with open(metadata_path) as fh:
-        meta = json.load(fh)
-    NUMERIC_FEATURES = meta["numeric_features"]
-    CATEGORICAL_FEATURES = meta["categorical_features"]
+    global MODEL_THRESHOLD, VERSION
+    default, NUMERIC_FEATURES, CATEGORICAL_FEATURES, MODEL_THRESHOLD = config(version, metadata_path)
+    VERSION = version
+    model_path = model_path or default
     FEATURE_SCHEMA = T.StructType(
         [T.StructField("transaction_id", T.LongType())]
         + [T.StructField(c, T.DoubleType()) for c in NUMERIC_FEATURES]
         + [T.StructField(c, T.StringType()) for c in CATEGORICAL_FEATURES]
     )
     MODEL = PipelineModel.load(model_path)
+    clf = MODEL.stages[-1]
+    expected = (BASE + ["v2_numeric_" + c for c in NUM]
+                + ["v2_index_" + c for c in CATEGORICAL_FEATURES]
+                if version == "v3" else BASE + ["ProductCD_index"])
+    if (clf.numFeatures != len(expected) or clf.numClasses != 2
+            or clf.getNumTrees != (100 if version == "v3" else 30)
+            or MODEL.stages[-2].getInputCols() != expected):
+        raise ValueError("Model ve metadata uyuşmuyor")
+    print(f"Sürüm {VERSION} | Eşik {MODEL_THRESHOLD}")
     print(f"Model yuklendi: {model_path} | {len(NUMERIC_FEATURES)} sayisal + "
           f"{len(CATEGORICAL_FEATURES)} kategorik ozellik")
 
@@ -130,21 +182,16 @@ def risk_level(score):
 
 
 def model_scores(spark, computed):
-    """Her islem icin modelin fraud olasiligini hesaplar: {TransactionID: olasilik}."""
-    rows = []
-    for txn, f in computed:
-        row = {"transaction_id": txn["TransactionID"]}
-        for c in NUMERIC_FEATURES:
-            row[c] = float(f[c] or 0.0)
-        for c in CATEGORICAL_FEATURES:
-            row[c] = txn[c]
-        rows.append(row)
+    rows = [feature_row(txn, f, VERSION) for txn, f in computed]
     feat_df = spark.createDataFrame(rows, FEATURE_SCHEMA)
     scored = (MODEL.transform(feat_df)
               .select("transaction_id",
                       vector_to_array("probability")[1].alias("fraud_score"))
               .collect())
-    return {r["transaction_id"]: float(r["fraud_score"]) for r in scored}
+    result = {r["transaction_id"]: float(r["fraud_score"]) for r in scored}
+    if len(result) != len(rows) or not all(0 <= x <= 1 for x in result.values()):
+        raise ValueError("Geçersiz veya eksik skor")
+    return result
 
 
 def build_record(txn, f, fraud_score, scored_at):
@@ -189,32 +236,24 @@ def process_batch(batch_df, batch_id):
     if not rows:
         return
 
-    # 1) Zaman sirasina diz; ayni kullanicinin ayni saniyedeki islemleri yan yana gelsin
-    rows.sort(key=lambda r: (r["TransactionDT"], r["user_id"], r["TransactionID"]))
-
-    # 2) Kullanici bazli ozellikler (feature_state.py)
-    computed = []
-    for (dt, uid), group in groupby(rows, key=lambda r: (r["TransactionDT"], r["user_id"])):
-        group = list(group)
-        state = USER_STATES.setdefault(uid, UserFeatureState())
-        try:
-            results = state.process_timestamp_group(dt, group)
-        except ValueError:
-            TOTALS["atlanan"] += len(group)
-            continue
-        by_id = {r["TransactionID"]: r for r in results}
-        for txn in group:
-            computed.append((txn, by_id[txn["TransactionID"]]))
-
-    if not computed:
-        return
-
+    for txn in rows:
+        validate_message(txn)
+    computed = list(compute(rows, USER_STATES))
     spark = batch_df.sparkSession
 
     # 3) Model skoru + kural skoru -> hibrit risk skoru
     scores = model_scores(spark, computed)
     scored_at = datetime.now(timezone.utc)
     records = [build_record(t, f, scores[t["TransactionID"]], scored_at) for t, f in computed]
+
+    if PREVIEW:
+        model_hits = sum(r["fraud_score"] >= MODEL_THRESHOLD for r in records)
+        hits = sum(r["is_alert"] for r in records)
+        TOTALS["islem"] += len(records)
+        TOTALS["alarm"] += hits
+        print(f"[Önizleme {batch_id}] işlem={len(records)} model={model_hits} "
+              f"hibrit={hits} toplam={TOTALS['islem']}", flush=True)
+        return
 
     df = spark.createDataFrame(records, RECORD_SCHEMA).cache()
 
@@ -245,6 +284,8 @@ def process_batch(batch_df, batch_id):
 
     df.unpersist()
 
+    model_alerts = sum(r["fraud_score"] >= MODEL_THRESHOLD for r in records)
+    print(f"Model alarmı={model_alerts} hibrit ek alarm={n_alert-model_alerts}")
     n = len(records)
     TOTALS["islem"] += n
     TOTALS["alarm"] += n_alert
@@ -257,17 +298,33 @@ def process_batch(batch_df, batch_id):
 
 def main():
     ap = argparse.ArgumentParser(description="Fraud streaming skorlama isi (model + kural)")
-    ap.add_argument("--model", default="models/gbt_v1")
-    ap.add_argument("--metadata", default="docs/model_training_metadata.json")
+    ap.add_argument("--version", choices=["v1", "v3"], default="v1")
+    ap.add_argument("--topic")
+    ap.add_argument("--preview", action="store_true", help="Sadece Kafka oku, sonuçları konsola yaz")
+    ap.add_argument("--data-dir", default="data/raw/ieee")
+    ap.add_argument("--model")
+    ap.add_argument("--metadata")
     ap.add_argument("--trigger", type=int, default=2, help="micro-batch araligi (sn)")
     ap.add_argument("--starting-offsets", default="latest", choices=["latest", "earliest"])
-    ap.add_argument("--checkpoint", default="checkpoints/streaming_job")
+    ap.add_argument("--checkpoint")
     args = ap.parse_args()
+
+    global PREVIEW
+    PREVIEW = args.preview
+    v3 = args.version == "v3"
+    args.topic = args.topic or ("transactions-v3" if v3 else "transactions")
+    args.checkpoint = args.checkpoint or ("checkpoints/streaming_v3" if v3 else "checkpoints/streaming_job")
+    if PREVIEW:
+        args.checkpoint += "_preview"
+    if v3 and Path(args.checkpoint).exists():
+        ap.error("Geçmiş bellekte tutulur. Yeni --checkpoint seçip test dönemini baştan oynatın.")
+    if v3:
+        warm_history(args.data_dir)
 
     spark = (SparkSession.builder
              .appName("fraud-streaming")
-             .master("local[*]")
-             .config("spark.jars.packages", PACKAGES)
+             .master("local[2]")
+             .config("spark.jars.packages", PACKAGES.split(",")[0] if PREVIEW else PACKAGES)
              .config("spark.sql.session.timeZone", "UTC")
              .config("spark.sql.shuffle.partitions", "4")
              .config("spark.cassandra.connection.host", "localhost")
@@ -278,19 +335,17 @@ def main():
              .getOrCreate())
     spark.sparkContext.setLogLevel("WARN")
 
-    load_model(args.model, args.metadata)
+    load_model(args.model, args.metadata, args.version)
 
     raw = (spark.readStream.format("kafka")
            .option("kafka.bootstrap.servers", KAFKA)
-           .option("subscribe", "transactions")
+           .option("subscribe", args.topic)
            .option("startingOffsets", args.starting_offsets)
            .option("maxOffsetsPerTrigger", 5000)
-           .option("failOnDataLoss", "false")
+           .option("failOnDataLoss", "true" if v3 else "false")
            .load())
 
-    txns = (raw.select(F.from_json(F.col("value").cast("string"), MESSAGE_SCHEMA).alias("t"))
-               .select("t.*")
-               .filter(F.col("TransactionID").isNotNull())
+    txns = (parse_messages(raw, args.version)
                .withColumn("event_time", F.expr("timestamp_millis(produced_at)"))
                .withWatermark("event_time", "1 minute")
                .dropDuplicatesWithinWatermark(["TransactionID"]))
@@ -301,6 +356,8 @@ def main():
                  .trigger(processingTime=f"{args.trigger} seconds")
                  .start())
 
+    if args.starting_offsets == "latest" and v3:
+        query.processAllAvailable()
     print("Streaming basladi. Durdurmak icin Ctrl+C")
     try:
         query.awaitTermination()
