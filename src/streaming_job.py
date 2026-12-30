@@ -55,6 +55,7 @@ MODEL_WEIGHT = 0.8
 RULE_WEIGHT = 0.2
 HIGH_THRESHOLD = 70    # >= 70 -> Yuksek (alarm)
 MEDIUM_THRESHOLD = 40  # 40-69 -> Orta
+VERIFY_THRESHOLD = 0.60  # model skoru 0.60 - esik arasi -> Dogrulama (SMS / 3D Secure)
 MODEL_THRESHOLD = None
 VERSION = None
 PREVIEW = False
@@ -208,7 +209,12 @@ def build_record(txn, f, fraud_score, scored_at):
     risk = round(MODEL_WEIGHT * fraud_score * 100 + RULE_WEIGHT * rule_score, 2)
     # Alarm: dogrulanmis model esigi VEYA hibrit risk >= 70
     is_alert = fraud_score >= MODEL_THRESHOLD or risk >= HIGH_THRESHOLD
-    level = "Yuksek" if is_alert else risk_level(risk)
+    if is_alert:
+        level = "Yuksek"
+    elif fraud_score >= VERIFY_THRESHOLD:
+        level = "Dogrulama"
+    else:
+        level = risk_level(risk)
     produced_at = datetime.fromtimestamp(txn["produced_at"] / 1000, tz=timezone.utc)
     return {
         "transaction_id": txn["TransactionID"],
